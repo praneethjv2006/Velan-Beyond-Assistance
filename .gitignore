@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Environment & Runtime Data
+.env
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.wav
+!piper/test*.wav
+!whisper.cpp/samples/*.wav
+
+# Large external directories already managed locally
+whisper.cpp/
+piper/
