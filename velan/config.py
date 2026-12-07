@@ -42,19 +42,24 @@ class VelanSettings(BaseSettings):
     max_history_messages: int = 10
     fast_path_enabled: bool = True
 
-    # Speech-to-Text (whisper.cpp)
+    # Speech-to-Text (Moonshine v2 real-time ONNX + whisper.cpp fallback)
+    stt_backend: Literal["moonshine", "whisper"] = "moonshine"
+    moonshine_model_dir: Path = (
+        PROJECT_ROOT / "velan" / "stt" / "models" / "sherpa-onnx-moonshine-base-en-quantized-2026-02-27"
+    )
+    moonshine_threads: int = 4
     whisper_mode: Literal["server", "cli"] = "server"
     whisper_cli_path: Path = PROJECT_ROOT / "whisper.cpp" / "build" / "bin" / "whisper-cli.exe"
     whisper_server_path: Path = PROJECT_ROOT / "whisper.cpp" / "build" / "bin" / "whisper-server.exe"
     whisper_server_host: str = "127.0.0.1"
     whisper_server_port: int = 8178
-    whisper_model_path: Path = PROJECT_ROOT / "whisper.cpp" / "ggml-tiny.en.bin"
+    whisper_model_path: Path = PROJECT_ROOT / "whisper.cpp" / "ggml-base.en.bin"
     whisper_threads: int = 8
     whisper_beam_size: int = 1
     whisper_best_of: int = 1
     whisper_audio_ctx: int = 512
     whisper_language: str = "en"
-    whisper_initial_prompt: str = "Velan"
+    whisper_initial_prompt: str = "Velan, hey Velan, open YouTube, open WhatsApp, pause, continue, stop."
 
     # Text-to-Speech (Piper)
     piper_model_path: Path = PROJECT_ROOT / "piper" / "voices" / "en_US-bryce-medium.onnx"
@@ -62,15 +67,17 @@ class VelanSettings(BaseSettings):
     piper_length_scale: float = 0.95
     piper_volume: float = 1.0
 
-    # Audio & VAD - tuned for snappy end-of-speech detection
+    # Audio & VAD - neural Silero VAD + rolling onset buffer for fast real-time capture
     sample_rate: int = 16000
     block_duration_ms: int = 20
+    vad_model_path: Path = PROJECT_ROOT / "velan" / "voice" / "models" / "silero_vad.onnx"
+    silero_vad_threshold: float = 0.30
     vad_energy_multiplier: float = 2.5
     vad_min_rms: float = 0.012
-    vad_silence_duration_s: float = 0.55
-    vad_min_speech_s: float = 0.25
+    vad_silence_duration_s: float = 0.42
+    vad_min_speech_s: float = 0.10
     vad_max_speech_s: float = 10.0
-    vad_pre_buffer_s: float = 0.30
+    vad_pre_buffer_s: float = 0.42
     input_device: int | None = None
     output_device: int | None = None
 
@@ -83,11 +90,11 @@ class VelanSettings(BaseSettings):
     # Speaker Verification (only respond to enrolled owner's voice)
     speaker_verify_enabled: bool = True
     speaker_model_path: Path = (
-        PROJECT_ROOT / "velan" / "voice" / "models" / "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+        PROJECT_ROOT / "velan" / "voice" / "models" / "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
     )
     speaker_enrollment_dir: Path = PROJECT_ROOT / "data" / "voice_enrollment"
     speaker_voiceprint_path: Path = PROJECT_ROOT / "data" / "owner_voiceprint.npy"
-    speaker_similarity_threshold: float = 0.58
+    speaker_similarity_threshold: float = 0.40
     speaker_threads: int = 2
 
     # Persistence & Memory

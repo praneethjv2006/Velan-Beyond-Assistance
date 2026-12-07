@@ -9,12 +9,18 @@ import re
 import sys
 import time
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from rich.console import Console
 from rich.panel import Panel
 
+from velan.agent.execution import (
+    ExecutionController,
+    OperationStoppedError,
+    classify_execution_control,
+    use_controller,
+)
 from velan.agent.graph import VelanAgent
 from velan.audio.listener import VoiceListener, extract_wake_command
 from velan.config import VelanSettings, get_settings
@@ -118,9 +124,14 @@ async def _handle_streaming_turn(
             sentence_queue=sentence_queue,
             thread_id=thread_id,
         )
-    except Exception:
-        await sentence_queue.put(None)
-        await tts_task
+    except BaseException:
+        sentence_queue.put_nowait(None)
+        tts.stop_speaking()
+        tts_task.cancel()
+        try:
+            await tts_task
+        except BaseException:
+            pass
         raise
 
     await tts_task
@@ -134,43 +145,188 @@ async def run_text_loop(
     tts: Optional[PiperTTS],
     sqlite_store: SQLiteMemoryStore,
     thread_id: str,
+    wake_word: str = "velan",
 ) -> None:
     """Interactive text CLI loop sharing the exact same LangGraph & SQLite state."""
-    console.print("[green]Text mode active.[/green] Commands: /facts, /history, /exit")
+    console.print(
+        "[green]Text mode active.[/green] Commands: /facts, /history, /exit "
+        "(type pause/wait, continue, or stop while running)"
+    )
     await _speak(tts, None, "Velan online and ready in text mode.")
 
-    while True:
-        try:
-            user_text = (await asyncio.to_thread(input, "\nYou> ")).strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not user_text:
-            continue
+    controller = ExecutionController(
+        on_pause=(lambda: tts.pause_queue()) if tts is not None else None,
+        on_resume=(lambda: tts.resume_queue()) if tts is not None else None,
+        on_stop=(lambda: tts.stop_speaking()) if tts is not None else None,
+    )
+    command_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=8)
+    confirm_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=4)
+    exit_requested = asyncio.Event()
+    awaiting_confirm = False
 
-        if user_text.lower() in {"/exit", "/quit", "exit", "quit"}:
+    async def _stdin_reader() -> None:
+        while not exit_requested.is_set():
+            try:
+                raw = await asyncio.to_thread(input, "")
+            except (EOFError, KeyboardInterrupt):
+                exit_requested.set()
+                await command_queue.put(None)
+                if awaiting_confirm:
+                    await confirm_queue.put(None)
+                break
+
+            line = raw.strip()
+            if not line:
+                if not controller.is_active and not awaiting_confirm:
+                    console.print("\nYou> ", end="")
+                continue
+
+            if line.lower() in {"/exit", "/quit", "exit", "quit"}:
+                exit_requested.set()
+                if controller.is_active:
+                    controller.stop()
+                await command_queue.put(None)
+                if awaiting_confirm:
+                    await confirm_queue.put("no")
+                break
+
+            if awaiting_confirm:
+                ctrl, _ = classify_execution_control(line, wake_word)
+                if ctrl == "pause":
+                    if controller.pause():
+                        console.print("[yellow][paused][/yellow] Type 'continue' to resume or 'stop' to cancel.")
+                    continue
+                if ctrl == "resume":
+                    if controller.resume():
+                        console.print("[green][continuing][/green]")
+                        await confirm_queue.put("__VELAN_RESUMED__")
+                    continue
+                if ctrl == "stop":
+                    controller.stop()
+                    await confirm_queue.put("no")
+                    continue
+                if controller.is_paused:
+                    console.print("[yellow]Paused. Type 'continue' to resume or 'stop' to cancel.[/yellow]")
+                    continue
+                await confirm_queue.put(line)
+                continue
+
+            if controller.is_active:
+                ctrl, _ = classify_execution_control(line, wake_word)
+                if ctrl == "pause":
+                    if controller.pause():
+                        console.print("[yellow][paused][/yellow] Type 'continue' to resume or 'stop' to cancel.")
+                        await _speak(tts, None, "Paused.")
+                    continue
+                if ctrl == "resume":
+                    if controller.resume():
+                        console.print("[green][continuing][/green]")
+                        await _speak(tts, None, "Continuing.")
+                    continue
+                if ctrl == "stop":
+                    console.print("[red][stopping][/red]")
+                    while not command_queue.empty():
+                        try:
+                            command_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    controller.stop()
+                    continue
+                if controller.inject_message(line):
+                    console.print(f"[bold green]You (live):[/bold green] {line}")
+                else:
+                    await command_queue.put(line)
+                    console.print(f"[dim][queued]: {line}[/dim]")
+                continue
+
+            ctrl, had_ww = classify_execution_control(line, wake_word)
+            if ctrl is not None and had_ww:
+                await _speak(tts, None, "Nothing is running right now.")
+                console.print("\nYou> ", end="")
+                continue
+
+            await command_queue.put(line)
+
+    reader_task = asyncio.create_task(_stdin_reader())
+    try:
+        console.print("\nYou> ", end="")
+        while True:
+            user_text = await command_queue.get()
+            if user_text is None:
+                if exit_requested.is_set():
+                    break
+                continue
+
+            if user_text.lower() == "/facts":
+                facts = await sqlite_store.search_facts("", limit=20)
+                if not facts:
+                    console.print("[dim]No long-term facts stored yet.[/dim]")
+                else:
+                    for f in facts:
+                        console.print(f"- [bold]{f['key']}[/bold]: {f['value']} ({f['category']})")
+                console.print("\nYou> ", end="")
+                continue
+            if user_text.lower() == "/history":
+                turns = await sqlite_store.get_recent_turns(thread_id, limit=12)
+                for t in turns:
+                    console.print(f"[dim]{t['created_at']}[/dim] [bold]{t['role']}:[/bold] {t['content']}")
+                console.print("\nYou> ", end="")
+                continue
+
+            async def _run_text_turn() -> tuple[str, Optional[dict]]:
+                with use_controller(controller):
+                    return await _handle_streaming_turn(agent, tts, None, user_text, thread_id)
+
+            op_task = asyncio.create_task(_run_text_turn())
+            controller.begin(op_task)
+            console.print("[dim][listening — type pause/wait, continue, or stop][/dim]")
+            try:
+                reply, pending = await op_task
+                while pending is not None:
+                    await _speak(tts, None, reply)
+                    awaiting_confirm = True
+                    console.print("Confirm [y/N]> ", end="")
+                    while True:
+                        ans = await confirm_queue.get()
+                        if ans == "__VELAN_RESUMED__":
+                            console.print("Confirm [y/N]> ", end="")
+                            continue
+                        break
+                    awaiting_confirm = False
+                    approved = _is_affirmative(ans) if ans is not None else False
+
+                    async def _run_text_confirm() -> tuple[str, Optional[dict]]:
+                        with use_controller(controller):
+                            return await agent.resume_confirmation(approved, thread_id=thread_id)
+
+                    confirm_task = asyncio.create_task(_run_text_confirm())
+                    controller.set_task(confirm_task)
+                    reply, pending = await confirm_task
+                    if pending is None:
+                        await _speak(tts, None, reply)
+            except (OperationStoppedError, asyncio.CancelledError):
+                awaiting_confirm = False
+                await agent.cleanup_stopped_turn(thread_id)
+                if not exit_requested.is_set() or controller.is_stopping:
+                    await _speak(tts, None, "Stopped.")
+            finally:
+                awaiting_confirm = False
+                controller.finish()
+
+            if exit_requested.is_set() and command_queue.empty():
+                break
+            if not exit_requested.is_set():
+                console.print("\nYou> ", end="")
+
+        if exit_requested.is_set():
             await _speak(tts, None, "Goodbye.")
-            break
-        if user_text.lower() == "/facts":
-            facts = await sqlite_store.search_facts("", limit=20)
-            if not facts:
-                console.print("[dim]No long-term facts stored yet.[/dim]")
-            else:
-                for f in facts:
-                    console.print(f"- [bold]{f['key']}[/bold]: {f['value']} ({f['category']})")
-            continue
-        if user_text.lower() == "/history":
-            turns = await sqlite_store.get_recent_turns(thread_id, limit=12)
-            for t in turns:
-                console.print(f"[dim]{t['created_at']}[/dim] [bold]{t['role']}:[/bold] {t['content']}")
-            continue
-
-        reply, pending = await _handle_streaming_turn(agent, tts, None, user_text, thread_id)
-        while pending is not None:
-            await _speak(tts, None, reply)
-            ans = (await asyncio.to_thread(input, "Confirm [y/N]> ")).strip()
-            reply, pending = await agent.resume_confirmation(_is_affirmative(ans), thread_id=thread_id)
-            if pending is None:
-                await _speak(tts, None, reply)
+    finally:
+        if not reader_task.done():
+            reader_task.cancel()
+            try:
+                await reader_task
+            except BaseException:
+                pass
 
 
 async def run_voice_loop(
@@ -182,36 +338,55 @@ async def run_voice_loop(
     thread_id: str,
     verifier: Optional[SpeakerVerifier] = None,
 ) -> None:
-    """Continuous hands-free voice loop with speaker verification, wake word, and streaming TTS."""
+    """Continuous hands-free voice loop with background listening during operations (pause/continue/stop)."""
     await listener.start()
     wake_hint = (
         f"Say '{settings.wake_word}' to talk."
         if settings.wake_word_enabled
         else "Continuous listening enabled (no wake word required)."
     )
-    console.print(f"[green]Voice mode active.[/green] {wake_hint} Press Ctrl+C to exit.")
+    console.print(
+        f"[green]Voice mode active.[/green] {wake_hint} "
+        "Say 'pause'/'wait', 'continue', or 'stop' anytime. Press Ctrl+C to exit."
+    )
     await _speak(tts, listener, "Velan online. Ready when you are.")
 
+    controller = ExecutionController(
+        on_pause=(lambda: tts.pause_queue()) if tts is not None else None,
+        on_resume=(lambda: tts.resume_queue()) if tts is not None else None,
+        on_stop=(lambda: tts.stop_speaking()) if tts is not None else None,
+    )
+    command_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=8)
+    confirm_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=4)
+    exit_requested = asyncio.Event()
+    speak_lock = asyncio.Lock()
+    awaiting_confirm = False
     follow_up_until = 0.0
 
-    try:
-        while True:
-            now = time.monotonic()
-            in_follow_up = now < follow_up_until
-            status_label = "follow-up" if in_follow_up else "listening"
-            console.print(f"[dim][{status_label}][/dim]", end="\r")
+    async def _speak_locked(text: str) -> None:
+        async with speak_lock:
+            await _speak(tts, listener, text)
 
-            wav_bytes = await listener.listen_utterance(timeout=1.0)
+    async def _voice_listener_task() -> None:
+        nonlocal follow_up_until
+        while not exit_requested.is_set():
+            if not controller.is_active and not awaiting_confirm:
+                status_label = "follow-up" if time.monotonic() < follow_up_until else "listening"
+                console.print(f"[dim][{status_label}][/dim]", end="\r")
+
+            wav_bytes = await listener.listen_utterance(timeout=0.5)
             if wav_bytes is None:
                 continue
 
             if verifier is not None and verifier.is_enrolled:
                 is_owner, sim = await verifier.verify_wav_bytes_async(wav_bytes)
                 if not is_owner:
-                    console.print(f"[dim]Ignored non-owner voice (sim={sim:.2f})[/dim]")
+                    if sim > 0.0:
+                        console.print(f"[dim]Ignored non-owner voice (sim={sim:.2f})[/dim]")
                     continue
 
-            console.print("[yellow][transcribing][/yellow]   ", end="\r")
+            if not controller.is_active:
+                console.print("[yellow][transcribing][/yellow]   ", end="\r")
             try:
                 transcript = await stt.transcribe_wav_bytes(wav_bytes)
             except Exception as exc:
@@ -221,57 +396,191 @@ async def run_voice_loop(
             if not transcript:
                 continue
 
-            command_text = transcript
-            if settings.wake_word_enabled and not in_follow_up:
-                triggered, remainder = extract_wake_command(transcript, settings.wake_word)
-                if not triggered:
-                    console.print(f"[dim]Heard (ignored): {transcript}[/dim]")
-                    continue
-                if not remainder:
-                    await _speak(tts, listener, "Yes?")
-                    follow_up_until = time.monotonic() + settings.follow_up_window_s
-                    continue
-                command_text = remainder
+            in_follow_up = time.monotonic() < follow_up_until
+            ctrl, had_ww = classify_execution_control(transcript, settings.wake_word)
 
-            console.print(f"\n[bold green]You:[/bold green] {command_text}")
-            if _is_exit_command(command_text):
-                await _speak(tts, listener, "Shutting down. Goodbye.")
-                break
-
-            console.print("[magenta][thinking][/magenta]")
-            reply, pending = await _handle_streaming_turn(agent, tts, listener, command_text, thread_id)
-
-            while pending is not None:
-                await _speak(tts, listener, reply)
-                console.print("[bold yellow][awaiting owner voice confirmation: say yes or no][/bold yellow]")
-                confirm_deadline = time.monotonic() + 12.0
-                confirm_wav: Optional[bytes] = None
-                while time.monotonic() < confirm_deadline:
-                    remaining = max(0.5, confirm_deadline - time.monotonic())
-                    candidate_wav = await listener.listen_utterance(timeout=remaining)
-                    if candidate_wav is None:
-                        break
-                    if verifier is not None and verifier.is_enrolled:
-                        is_owner, sim = await verifier.verify_wav_bytes_async(candidate_wav)
-                        if not is_owner:
-                            console.print(f"[dim]Ignored non-owner confirmation (sim={sim:.2f})[/dim]")
-                            continue
-                    confirm_wav = candidate_wav
+            # Check explicit exit commands first
+            triggered_ww, ww_remainder = extract_wake_command(transcript, settings.wake_word)
+            exit_candidate = ww_remainder if triggered_ww else transcript
+            if _is_exit_command(transcript) or (triggered_ww and _is_exit_command(exit_candidate)):
+                if controller.is_active or not settings.wake_word_enabled or in_follow_up or triggered_ww:
+                    console.print(f"\n[bold green]You:[/bold green] {transcript}")
+                    exit_requested.set()
+                    controller.stop()
+                    await command_queue.put(None)
+                    if awaiting_confirm:
+                        await confirm_queue.put("no")
                     break
 
-                if confirm_wav is None:
-                    reply, pending = await agent.resume_confirmation(False, thread_id=thread_id)
-                else:
-                    confirm_text = await stt.transcribe_wav_bytes(confirm_wav)
-                    console.print(f"[bold green]You (confirm):[/bold green] {confirm_text or '(no speech)'}")
-                    approved = _is_affirmative(confirm_text)
-                    reply, pending = await agent.resume_confirmation(approved, thread_id=thread_id)
+            # 1) Active confirmation prompt
+            if awaiting_confirm:
+                if ctrl == "pause":
+                    if controller.pause():
+                        console.print(f"\n[bold yellow][paused][/bold yellow] ({transcript})")
+                        await _speak_locked("Paused. Say continue when ready, or stop to cancel.")
+                    continue
+                if ctrl == "resume":
+                    if controller.is_paused:
+                        console.print(f"\n[bold green][continuing][/bold green] ({transcript})")
+                        controller.resume()
+                        await confirm_queue.put("__VELAN_RESUMED__")
+                    continue
+                if ctrl == "stop":
+                    console.print(f"\n[bold red][stopping][/bold red] ({transcript})")
+                    controller.stop()
+                    await confirm_queue.put("no")
+                    continue
+                if controller.is_paused:
+                    if not settings.wake_word_enabled or had_ww or triggered_ww:
+                        await _speak_locked("Paused. Say continue to resume, or stop to cancel.")
+                    continue
+                await confirm_queue.put(transcript)
+                continue
 
-                if pending is None:
-                    await _speak(tts, listener, reply)
+            # 2) Operation currently running or paused -> listen for pause/continue/stop
+            if controller.is_active:
+                if ctrl == "pause":
+                    if controller.pause():
+                        console.print(f"\n[bold yellow][paused][/bold yellow] ({transcript}) — say 'continue' or 'stop'")
+                    continue
+                if ctrl == "resume":
+                    if controller.is_paused:
+                        console.print(f"\n[bold green][continuing][/bold green] ({transcript})")
+                        controller.resume()
+                    continue
+                if ctrl == "stop":
+                    console.print(f"\n[bold red][stopping][/bold red] ({transcript})")
+                    while not command_queue.empty():
+                        try:
+                            command_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    controller.stop()
+                    continue
+
+                # Non-control speech while agent is running -> inject straight into active LLM context
+                cmd_text = ww_remainder if (triggered_ww and ww_remainder) else transcript
+                if cmd_text:
+                    if controller.inject_message(cmd_text):
+                        console.print(f"\n[bold green]You (live):[/bold green] {cmd_text}")
+                    else:
+                        try:
+                            command_queue.put_nowait(cmd_text)
+                            console.print(f"\n[dim][queued]: {cmd_text}[/dim]")
+                        except asyncio.QueueFull:
+                            console.print("[yellow]Command queue full; ignoring.[/yellow]")
+                continue
+
+            # 3) Idle state
+            if ctrl is not None and had_ww:
+                console.print(f"\n[bold green]You:[/bold green] {transcript}")
+                await _speak_locked("Nothing is running right now.")
+                follow_up_until = time.monotonic() + settings.follow_up_window_s
+                continue
+
+            command_text = transcript
+            if settings.wake_word_enabled and not in_follow_up:
+                if not triggered_ww:
+                    console.print(
+                        f"[dim]Heard (ignored - say '{settings.wake_word}' first, or run with -NoWakeWord): "
+                        f"{transcript}[/dim]"
+                    )
+                    continue
+                if not ww_remainder:
+                    await _speak_locked("Yes?")
+                    follow_up_until = time.monotonic() + settings.follow_up_window_s
+                    continue
+                command_text = ww_remainder
+
+            if _is_exit_command(command_text):
+                console.print(f"\n[bold green]You:[/bold green] {command_text}")
+                exit_requested.set()
+                await command_queue.put(None)
+                break
+
+            await command_queue.put(command_text)
+
+    listener_task = asyncio.create_task(_voice_listener_task())
+    try:
+        while True:
+            command_text = await command_queue.get()
+            if command_text is None:
+                if exit_requested.is_set():
+                    break
+                continue
+
+            console.print(f"\n[bold green]You:[/bold green] {command_text}")
+            console.print("[magenta][thinking][/magenta]")
+
+            async def _run_voice_turn() -> tuple[str, Optional[dict]]:
+                with use_controller(controller):
+                    return await _handle_streaming_turn(agent, tts, listener, command_text, thread_id)
+
+            op_task = asyncio.create_task(_run_voice_turn())
+            controller.begin(op_task)
+            try:
+                reply, pending = await op_task
+
+                while pending is not None:
+                    await _speak_locked(reply)
+                    console.print("[bold yellow][awaiting owner voice confirmation: say yes or no][/bold yellow]")
+                    awaiting_confirm = True
+                    confirm_text: Optional[str] = None
+                    while True:
+                        if controller.is_paused:
+                            await asyncio.sleep(0.1)
+                            continue
+                        try:
+                            candidate = await asyncio.wait_for(confirm_queue.get(), timeout=12.0)
+                        except asyncio.TimeoutError:
+                            if controller.is_paused:
+                                continue
+                            break
+                        if candidate == "__VELAN_RESUMED__":
+                            continue
+                        confirm_text = candidate
+                        break
+                    awaiting_confirm = False
+
+                    if confirm_text is None:
+                        approved = False
+                    else:
+                        console.print(f"[bold green]You (confirm):[/bold green] {confirm_text}")
+                        approved = _is_affirmative(confirm_text)
+
+                    async def _run_voice_confirm() -> tuple[str, Optional[dict]]:
+                        with use_controller(controller):
+                            return await agent.resume_confirmation(approved, thread_id=thread_id)
+
+                    confirm_task = asyncio.create_task(_run_voice_confirm())
+                    controller.set_task(confirm_task)
+                    reply, pending = await confirm_task
+                    if pending is None:
+                        await _speak_locked(reply)
+            except (OperationStoppedError, asyncio.CancelledError):
+                awaiting_confirm = False
+                await agent.cleanup_stopped_turn(thread_id)
+                if not exit_requested.is_set():
+                    await _speak_locked("Stopped.")
+            finally:
+                awaiting_confirm = False
+                controller.finish()
 
             follow_up_until = time.monotonic() + settings.follow_up_window_s
+            if exit_requested.is_set() and command_queue.empty():
+                break
+
+        if exit_requested.is_set():
+            await _speak_locked("Shutting down. Goodbye.")
     finally:
+        exit_requested.set()
+        controller.stop()
+        if not listener_task.done():
+            listener_task.cancel()
+            try:
+                await listener_task
+            except BaseException:
+                pass
         await listener.stop()
 
 
@@ -297,7 +606,8 @@ async def async_main(args: argparse.Namespace) -> int:
     console.print(
         Panel.fit(
             f"[bold cyan]VELAN Local AI Assistant[/bold cyan]\n"
-            f"LLM: {settings.ollama_model} | STT: {settings.whisper_model_path.name} ({settings.whisper_mode}) | "
+            f"LLM: {settings.ollama_model} | "
+            f"STT: {settings.moonshine_model_dir.name if settings.stt_backend == 'moonshine' and settings.moonshine_model_dir.exists() else f'{settings.whisper_model_path.name} ({settings.whisper_mode})'} | "
             f"TTS: {settings.piper_model_path.name}\n"
             f"Thread: {thread_id} | Mode: {args.mode}",
             border_style="cyan",
@@ -353,8 +663,11 @@ async def async_main(args: argparse.Namespace) -> int:
     if tts is not None:
         console.print(f"[green]✓[/green] Piper TTS ready ({settings.piper_model_path.name})")
     if stt is not None:
-        stt_kind = "whisper-server warm" if stt._server_ready else "whisper-cli"
-        console.print(f"[green]✓[/green] STT ready ({settings.whisper_model_path.name}, {stt_kind})")
+        if stt._moonshine_ready:
+            stt_kind = f"Moonshine v2 real-time ({settings.moonshine_model_dir.name})"
+        else:
+            stt_kind = f"{settings.whisper_model_path.name}, {'whisper-server warm' if stt._server_ready else 'whisper-cli'}"
+        console.print(f"[green]✓[/green] STT ready ({stt_kind})")
     if verifier is not None:
         if verifier.is_enrolled:
             console.print(
@@ -368,7 +681,7 @@ async def async_main(args: argparse.Namespace) -> int:
 
     try:
         if args.mode == "text":
-            await run_text_loop(agent, tts, sqlite_store, thread_id)
+            await run_text_loop(agent, tts, sqlite_store, thread_id, wake_word=settings.wake_word)
         else:
             assert stt is not None
             listener = VoiceListener(settings)
@@ -385,7 +698,10 @@ async def async_main(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Velan local voice-controlled AI assistant")
-    parser.add_argument("--mode", choices=["voice", "text"], default="voice", help="Interaction mode")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--mode", choices=["voice", "text"], default="voice", help="Interaction mode")
+    mode_group.add_argument("--voice", action="store_const", const="voice", dest="mode", help="Use voice input mode")
+    mode_group.add_argument("--text", action="store_const", const="text", dest="mode", help="Use text input mode")
     parser.add_argument("--no-wake-word", action="store_true", help="Listen continuously without wake word")
     parser.add_argument("--no-speaker-verify", action="store_true", help="Disable owner-only speaker verification")
     parser.add_argument("--enroll-voice", action="store_true", help="Record enrollment samples and build voiceprint")

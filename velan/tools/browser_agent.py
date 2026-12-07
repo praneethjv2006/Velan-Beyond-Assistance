@@ -9,6 +9,7 @@ from typing import Any, Literal, Optional
 from langchain_core.tools import BaseTool, tool
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
+from velan.agent.execution import checkpoint_if_active
 from velan.config import VelanSettings
 from velan.tools.safety import validate_http_url
 from velan.tools.web_verifier import find_official_site_candidates, format_candidates_report
@@ -248,12 +249,16 @@ class BrowserSessionManager:
     async def open_url(self, url: str) -> str:
         safe_url = validate_http_url(url)
         async with self._lock:
+            await checkpoint_if_active()
             page = await self._ensure_page()
+            await checkpoint_if_active()
             await page.goto(safe_url, wait_until="domcontentloaded", timeout=self.settings.browser_timeout_ms)
+            await checkpoint_if_active()
             return await self._snapshot_page(page)
 
     async def inspect_page(self) -> str:
         async with self._lock:
+            await checkpoint_if_active()
             if self._page is None or self._page.is_closed():
                 return "No browser page is currently open. Call browser_open_url first."
             return await self._snapshot_page(self._page, settle_s=0.0)
@@ -270,6 +275,7 @@ class BrowserSessionManager:
             return await self.close()
 
         async with self._lock:
+            await checkpoint_if_active()
             if self._page is None or self._page.is_closed():
                 return "No browser page is currently open. Call browser_open_url first."
             page = self._page
@@ -322,6 +328,7 @@ class BrowserSessionManager:
                     self._page = newest
                     page = newest
 
+            await checkpoint_if_active()
             return await self._snapshot_page(page)
 
 

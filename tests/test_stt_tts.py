@@ -17,6 +17,7 @@ def test_wake_word_extraction() -> None:
     assert extract_wake_command("Velan, open notepad", "velan") == (True, "open notepad")
     assert extract_wake_command("Hey Velan what time is it?", "velan") == (True, "what time is it?")
     assert extract_wake_command("Hey villain, open notepad.", "velan") == (True, "open notepad.")
+    assert extract_wake_command("Whelan, open youtube", "velan") == (True, "open youtube")
     assert extract_wake_command("Vellan check system information", "velan") == (
         True,
         "check system information",
@@ -27,6 +28,7 @@ def test_wake_word_extraction() -> None:
 
 def test_cleaners() -> None:
     assert clean_whisper_transcript(" [BLANK_AUDIO]  Hello world (music) ") == "Hello world"
+    assert clean_whisper_transcript("(dah) (singing in foreign language)") == ""
     assert clean_whisper_transcript("[BLANK_AUDIO]") == ""
     assert clean_text_for_speech("Check [this](https://example.com/a/b) and `code` **now**.") == (
         "Check this and code now."
@@ -49,9 +51,10 @@ def test_audio_resampling_and_wav() -> None:
 def test_piper_to_whisper_server_and_cli_roundtrip() -> None:
     settings = get_settings()
     tts = PiperTTS(settings)
-    stt_server = WhisperSTT(settings)
+    stt_moonshine = WhisperSTT(settings)
+    stt_server = WhisperSTT(settings.model_copy(update={"stt_backend": "whisper"}))
 
-    async def _run() -> tuple[str, str]:
+    async def _run() -> tuple[str, str, str]:
         wav_22k = await tts.synthesize_to_wav_bytes("Velan, check system information.")
         with wave.open(io.BytesIO(wav_22k), "rb") as wf:
             rate = wf.getframerate()
@@ -59,6 +62,14 @@ def test_piper_to_whisper_server_and_cli_roundtrip() -> None:
         samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
         samples_16k = resample_float32(samples, src_rate=rate, dst_rate=16000)
         wav_16k = encode_wav_bytes(float32_to_pcm16(samples_16k), sample_rate=16000, channels=1)
+
+        # Test Moonshine v2 real-time backend
+        await stt_moonshine.start()
+        try:
+            assert stt_moonshine._moonshine_ready is True
+            moonshine_text = await stt_moonshine.transcribe_wav_bytes(wav_16k)
+        finally:
+            await stt_moonshine.stop()
 
         # Test persistent whisper-server mode
         await stt_server.start()
@@ -69,11 +80,12 @@ def test_piper_to_whisper_server_and_cli_roundtrip() -> None:
             await stt_server.stop()
 
         # Test CLI fallback mode
-        cli_settings = settings.model_copy(update={"whisper_mode": "cli"})
+        cli_settings = settings.model_copy(update={"stt_backend": "whisper", "whisper_mode": "cli"})
         stt_cli = WhisperSTT(cli_settings)
         cli_text = await stt_cli.transcribe_wav_bytes(wav_16k)
-        return server_text, cli_text
+        return moonshine_text, server_text, cli_text
 
-    srv_txt, cli_txt = asyncio.run(_run())
+    moon_txt, srv_txt, cli_txt = asyncio.run(_run())
+    assert "velan" in moon_txt.lower() or "system" in moon_txt.lower()
     assert "velan" in srv_txt.lower() or "system" in srv_txt.lower()
     assert "velan" in cli_txt.lower() or "system" in cli_txt.lower()

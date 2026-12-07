@@ -16,6 +16,9 @@ def test_parse_args_defaults_and_flags() -> None:
     assert args_text.no_tts is True
     assert args_text.thread == "work"
 
+    assert parse_args(["--text"]).mode == "text"
+    assert parse_args(["--voice"]).mode == "voice"
+
 
 def test_affirmative_and_exit_helpers() -> None:
     assert _is_affirmative("Yes, go ahead!")

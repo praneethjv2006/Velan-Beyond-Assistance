@@ -1,0 +1,589 @@
+"""Tests for background listening, pause/continue/stop control, and CLI mode arguments."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any, Optional
+
+import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+
+from velan.agent.execution import (
+    ExecutionController,
+    OperationStoppedError,
+    checkpoint_if_active,
+    classify_execution_control,
+    sync_checkpoint_if_active,
+    use_controller,
+)
+from velan.agent.graph import VelanAgent
+from velan.config import VelanSettings
+from velan.main import run_text_loop, run_voice_loop
+from velan.memory.semantic_store import SemanticMemoryStore
+from velan.memory.sqlite_store import SQLiteMemoryStore
+
+
+def test_classify_execution_control_variants() -> None:
+    assert classify_execution_control("pause") == ("pause", False)
+    assert classify_execution_control("Pause Velan.") == ("pause", True)
+    assert classify_execution_control("Hey Velan, pause please") == ("pause", True)
+    assert classify_execution_control("wait") == ("pause", False)
+    assert classify_execution_control("wait velan") == ("pause", True)
+    assert classify_execution_control("Velan, wait a second!") == ("pause", True)
+    assert classify_execution_control("hold on") == ("pause", False)
+    assert classify_execution_control("hey wait") == ("pause", False)
+    assert classify_execution_control("pause villain") == ("pause", True)
+
+    assert classify_execution_control("continue") == ("resume", False)
+    assert classify_execution_control("okay, continue") == ("resume", False)
+    assert classify_execution_control("continue velan") == ("resume", True)
+    assert classify_execution_control("Velan continue") == ("resume", True)
+    assert classify_execution_control("resume velan") == ("resume", True)
+    assert classify_execution_control("go ahead") == ("resume", False)
+
+    assert classify_execution_control("stop") == ("stop", False)
+    assert classify_execution_control("stop now") == ("stop", False)
+    assert classify_execution_control("okay stop") == ("stop", False)
+    assert classify_execution_control("stop velan") == ("stop", True)
+    assert classify_execution_control("Velan, stop it!") == ("stop", True)
+    assert classify_execution_control("cancel that") == ("stop", False)
+    assert classify_execution_control("abort velan") == ("stop", True)
+
+    # Must not misclassify media commands, exit commands, or regular sentences
+    assert classify_execution_control("pause music") == (None, False)
+    assert classify_execution_control("pause video") == (None, False)
+    assert classify_execution_control("stop listening") == (None, False)
+    assert classify_execution_control("goodbye") == (None, False)
+    assert classify_execution_control("open notepad") == (None, False)
+    assert classify_execution_control("wait for the page to load") == (None, False)
+
+
+def test_execution_controller_async_and_thread_checkpoints() -> None:
+    async def _run() -> None:
+        ctrl = ExecutionController()
+        ctrl.begin()
+        progress: list[str] = []
+
+        async def _worker() -> None:
+            with use_controller(ctrl):
+                progress.append("step1")
+                await checkpoint_if_active()
+                await asyncio.to_thread(sync_checkpoint_if_active)
+                progress.append("step2")
+
+        task = asyncio.create_task(_worker())
+        ctrl.set_task(task)
+        await asyncio.sleep(0.02)
+        assert progress == ["step1", "step2"]
+        await task
+        ctrl.finish()
+
+        # Now test pause -> resume
+        ctrl.begin()
+        paused_progress: list[str] = []
+        entered_pause = asyncio.Event()
+
+        async def _pausable_worker() -> None:
+            with use_controller(ctrl):
+                paused_progress.append("before")
+                entered_pause.set()
+                await asyncio.sleep(0.03)
+                await checkpoint_if_active()
+                paused_progress.append("after")
+
+        task2 = asyncio.create_task(_pausable_worker())
+        ctrl.set_task(task2)
+        await entered_pause.wait()
+        assert ctrl.pause() is True
+        await asyncio.sleep(0.06)
+        assert paused_progress == ["before"]
+        assert ctrl.resume() is True
+        await task2
+        assert paused_progress == ["before", "after"]
+        ctrl.finish()
+
+        # Now test pause -> stop raises OperationStoppedError / CancelledError
+        ctrl.begin()
+        stopped_flag = False
+        started_ev = asyncio.Event()
+
+        async def _stoppable_worker() -> None:
+            with use_controller(ctrl):
+                started_ev.set()
+                await asyncio.sleep(0.02)
+                await checkpoint_if_active()
+
+        task3 = asyncio.create_task(_stoppable_worker())
+        ctrl.set_task(task3)
+        await started_ev.wait()
+        ctrl.pause()
+        await asyncio.sleep(0.04)
+        ctrl.stop()
+        try:
+            await task3
+        except (OperationStoppedError, asyncio.CancelledError):
+            stopped_flag = True
+        assert stopped_flag is True
+        ctrl.finish()
+
+    asyncio.run(_run())
+
+
+class _ScriptedSlowModel(BaseChatModel):
+    responses: list[AIMessage]
+    idx: int = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-slow"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "_ScriptedSlowModel":
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: Optional[list[str]] = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        out = self.responses[min(self.idx, len(self.responses) - 1)]
+        self.idx += 1
+        return ChatResult(generations=[ChatGeneration(message=out)])
+
+
+def test_agent_cleanup_stopped_turn_repairs_dangling_tool_calls(tmp_path: Path) -> None:
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        checkpoint_db_path=tmp_path / "data" / "checkpoints.db",
+        memory_db_path=tmp_path / "data" / "memory.db",
+        fast_path_enabled=False,
+    )
+    settings.ensure_directories()
+
+    model = _ScriptedSlowModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "get_volume", "args": {}, "id": "tc_1", "type": "tool_call"}],
+            ),
+            AIMessage(content="Volume checked."),
+            AIMessage(content="All good now."),
+        ]
+    )
+
+    async def _run() -> None:
+        sqlite_store = SQLiteMemoryStore(settings.memory_db_path)
+        sem = SemanticMemoryStore(settings.chroma_dir, enabled=False)
+        agent = VelanAgent(settings, sqlite_store, sem, llm=model)
+        await agent.initialize()
+
+        ctrl = ExecutionController()
+        ctrl.begin()
+        q: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+        # Stop right after agent_node produces a tool call (before safe_tools_node runs)
+        orig_checkpoint = ctrl.checkpoint
+
+        calls = 0
+
+        async def _stop_on_second_checkpoint() -> None:
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                ctrl.stop()
+            await orig_checkpoint()
+
+        ctrl.checkpoint = _stop_on_second_checkpoint  # type: ignore[method-assign]
+
+        with pytest.raises(OperationStoppedError):
+            with use_controller(ctrl):
+                await agent.stream_user_input("Check volume", sentence_queue=q, thread_id="t-stop")
+
+        await agent.cleanup_stopped_turn("t-stop")
+        ctrl.finish()
+
+        # Next turn on the same thread must succeed cleanly without dangling tool_calls error
+        q2: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        model.idx = 2
+        reply, pending, _ = await agent.stream_user_input("Hello again", sentence_queue=q2, thread_id="t-stop")
+        assert pending is None
+        assert reply == "All good now."
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_voice_loop_listens_during_operation_and_handles_pause_continue_stop(tmp_path: Path) -> None:
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        wake_word="velan",
+        wake_word_enabled=True,
+        follow_up_window_s=20.0,
+    )
+
+    class _FakeListener:
+        def __init__(self, script: asyncio.Queue[Optional[bytes]]) -> None:
+            self.script = script
+            self.paused = False
+            self.started = False
+            self.stopped = False
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+        def set_paused(self, paused: bool) -> None:
+            self.paused = paused
+
+        async def listen_utterance(self, timeout: float | None = None) -> bytes | None:
+            try:
+                return await asyncio.wait_for(self.script.get(), timeout=timeout or 0.1)
+            except asyncio.TimeoutError:
+                return None
+
+    class _FakeSTT:
+        async def transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
+            return wav_bytes.decode("utf-8")
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+            self.op1_started = asyncio.Event()
+            self.op2_started = asyncio.Event()
+            self.cleaned_up = 0
+
+        async def stream_user_input(
+            self,
+            text: str,
+            sentence_queue: asyncio.Queue[Optional[str]],
+            thread_id: Optional[str] = None,
+        ) -> tuple[str, Optional[dict], bool]:
+            if "first" in text:
+                self.events.append("op1_start")
+                self.op1_started.set()
+                await asyncio.sleep(0.05)
+                await checkpoint_if_active()
+                self.events.append("op1_done")
+                await sentence_queue.put("First done.")
+                await sentence_queue.put(None)
+                return "First done.", None, True
+
+            self.events.append("op2_start")
+            self.op2_started.set()
+            for _ in range(20):
+                await asyncio.sleep(0.03)
+                await checkpoint_if_active()
+            self.events.append("op2_done")
+            await sentence_queue.put("Second done.")
+            await sentence_queue.put(None)
+            return "Second done.", None, True
+
+        async def cleanup_stopped_turn(self, thread_id: Optional[str] = None) -> None:
+            self.cleaned_up += 1
+            self.events.append("op2_cleaned")
+
+    async def _run() -> None:
+        utterances: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
+        listener = _FakeListener(utterances)
+        stt = _FakeSTT()
+        agent = _FakeAgent()
+
+        async def _driver() -> None:
+            await utterances.put(b"Velan, do first task")
+            await agent.op1_started.wait()
+            # While op1 is running, say pause/wait without wake word
+            await utterances.put(b"wait velan")
+            await asyncio.sleep(0.12)
+            assert agent.events == ["op1_start"]
+            # Resume op1
+            await utterances.put(b"continue velan")
+            await asyncio.sleep(0.12)
+            assert agent.events == ["op1_start", "op1_done"]
+
+            # Start op2 (in follow-up window) and then stop it mid-flight
+            await utterances.put(b"do second task")
+            await agent.op2_started.wait()
+            await utterances.put(b"stop")
+            await asyncio.sleep(0.12)
+            assert "op2_done" not in agent.events
+            assert agent.cleaned_up == 1
+
+            # Exit cleanly
+            await utterances.put(b"goodbye")
+
+        driver_task = asyncio.create_task(_driver())
+        await asyncio.wait_for(
+            run_voice_loop(
+                settings=settings,
+                agent=agent,  # type: ignore[arg-type]
+                stt=stt,  # type: ignore[arg-type]
+                tts=None,
+                listener=listener,  # type: ignore[arg-type]
+                thread_id="t-voice",
+                verifier=None,
+            ),
+            timeout=5.0,
+        )
+        await driver_task
+        assert listener.stopped is True
+
+    asyncio.run(_run())
+
+
+def test_text_loop_concurrent_pause_continue_stop(tmp_path: Path, monkeypatch) -> None:
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+            self.op1_started = asyncio.Event()
+            self.op2_started = asyncio.Event()
+            self.cleaned = 0
+
+        async def stream_user_input(
+            self,
+            text: str,
+            sentence_queue: asyncio.Queue[Optional[str]],
+            thread_id: Optional[str] = None,
+        ) -> tuple[str, Optional[dict], bool]:
+            if "task1" in text:
+                self.events.append("t1_start")
+                self.op1_started.set()
+                await asyncio.sleep(0.05)
+                await checkpoint_if_active()
+                self.events.append("t1_done")
+                await sentence_queue.put("Task 1 done.")
+                await sentence_queue.put(None)
+                return "Task 1 done.", None, True
+
+            self.events.append("t2_start")
+            self.op2_started.set()
+            for _ in range(20):
+                await asyncio.sleep(0.03)
+                await checkpoint_if_active()
+            self.events.append("t2_done")
+            await sentence_queue.put("Task 2 done.")
+            await sentence_queue.put(None)
+            return "Task 2 done.", None, True
+
+        async def cleanup_stopped_turn(self, thread_id: Optional[str] = None) -> None:
+            self.cleaned += 1
+
+    async def _run() -> None:
+        sqlite_store = SQLiteMemoryStore(tmp_path / "text_mem.db")
+        agent = _FakeAgent()
+        input_queue: asyncio.Queue[str] = asyncio.Queue()
+
+        def _fake_input(_prompt: str = "") -> str:
+            # Wait synchronously on a queue via thread-safe busy wait
+            import time
+
+            while input_queue.empty():
+                time.sleep(0.01)
+            return input_queue.get_nowait()
+
+        monkeypatch.setattr("builtins.input", _fake_input)
+
+        async def _driver() -> None:
+            await input_queue.put("run task1")
+            await agent.op1_started.wait()
+            await input_queue.put("pause")
+            await asyncio.sleep(0.1)
+            assert agent.events == ["t1_start"]
+            await input_queue.put("continue")
+            await asyncio.sleep(0.1)
+            assert agent.events == ["t1_start", "t1_done"]
+
+            await input_queue.put("run task2")
+            await agent.op2_started.wait()
+            await input_queue.put("stop")
+            await asyncio.sleep(0.1)
+            assert "t2_done" not in agent.events
+            assert agent.cleaned == 1
+            await input_queue.put("/exit")
+
+        driver_task = asyncio.create_task(_driver())
+        await asyncio.wait_for(
+            run_text_loop(agent, None, sqlite_store, "t-text"),  # type: ignore[arg-type]
+            timeout=5.0,
+        )
+        await driver_task
+        await sqlite_store.close()
+
+    asyncio.run(_run())
+
+
+def test_live_context_injection_during_running_agent(tmp_path: Path) -> None:
+    from typing import AsyncIterator
+    from langchain_core.messages import AIMessageChunk, HumanMessage
+    from langchain_core.outputs import ChatGenerationChunk
+
+    observed_calls: list[list[str]] = []
+    first_call_started = asyncio.Event()
+
+    class _SlowStreamingModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "slow-streaming"
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> "_SlowStreamingModel":
+            return self
+
+        def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any) -> ChatResult:
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="fallback"))])
+
+        async def _astream(
+            self,
+            messages: list[BaseMessage],
+            stop: Optional[list[str]] = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> AsyncIterator[ChatGenerationChunk]:
+            human_contents = [str(m.content) for m in messages if isinstance(m, HumanMessage)]
+            observed_calls.append(human_contents)
+            if len(observed_calls) == 1:
+                first_call_started.set()
+                await asyncio.sleep(0.35)
+                yield ChatGenerationChunk(message=AIMessageChunk(content="Stale poem."))
+            else:
+                yield ChatGenerationChunk(message=AIMessageChunk(content="Summer poem in two lines."))
+
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        checkpoint_db_path=tmp_path / "data" / "cp_live.db",
+        memory_db_path=tmp_path / "data" / "mem_live.db",
+        fast_path_enabled=False,
+    )
+    settings.ensure_directories()
+
+    async def _run() -> None:
+        agent = VelanAgent(
+            settings,
+            SQLiteMemoryStore(settings.memory_db_path),
+            SemanticMemoryStore(settings.chroma_dir, enabled=False),
+            llm=_SlowStreamingModel(),
+        )
+        await agent.initialize()
+        ctrl = ExecutionController()
+        ctrl.begin()
+        q: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+        async def _injector() -> None:
+            await first_call_started.wait()
+            await asyncio.sleep(0.03)
+            assert ctrl.inject_message("make it two lines about summer") is True
+
+        inj_task = asyncio.create_task(_injector())
+        with use_controller(ctrl):
+            reply, pending, _ = await agent.stream_user_input(
+                "Write a poem",
+                sentence_queue=q,
+                thread_id="live-steer",
+            )
+        await inj_task
+        ctrl.finish()
+
+        assert pending is None
+        assert reply == "Summer poem in two lines."
+        # First call had only initial message; second call immediately combined initial + live message
+        assert len(observed_calls) == 2
+        assert observed_calls[0] == ["Write a poem"]
+        assert observed_calls[1] == ["Write a poem", "make it two lines about summer"]
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_voice_loop_injects_live_speech_without_wake_word(tmp_path: Path) -> None:
+    from velan.agent.execution import get_current_controller
+
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        wake_word="velan",
+        wake_word_enabled=True,
+        follow_up_window_s=20.0,
+    )
+
+    class _FakeListener:
+        def __init__(self, script: asyncio.Queue[Optional[bytes]]) -> None:
+            self.script = script
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        def set_paused(self, paused: bool) -> None:
+            pass
+
+        async def listen_utterance(self, timeout: float | None = None) -> bytes | None:
+            try:
+                return await asyncio.wait_for(self.script.get(), timeout=timeout or 0.1)
+            except asyncio.TimeoutError:
+                return None
+
+    class _FakeSTT:
+        async def transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
+            return wav_bytes.decode("utf-8")
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.injected_seen: list[str] = []
+
+        async def stream_user_input(
+            self,
+            text: str,
+            sentence_queue: asyncio.Queue[Optional[str]],
+            thread_id: Optional[str] = None,
+        ) -> tuple[str, Optional[dict], bool]:
+            self.started.set()
+            ctrl = get_current_controller()
+            assert ctrl is not None
+            await ctrl.wait_for_steer()
+            self.injected_seen.extend(ctrl.drain_injected_messages())
+            await sentence_queue.put("Combined done.")
+            await sentence_queue.put(None)
+            return "Combined done.", None, True
+
+        async def cleanup_stopped_turn(self, thread_id: Optional[str] = None) -> None:
+            pass
+
+    async def _run() -> None:
+        utterances: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
+        agent = _FakeAgent()
+
+        async def _driver() -> None:
+            await utterances.put(b"Velan, start task")
+            await agent.started.wait()
+            # Speak without wake word while agent is running -> must go directly into active context
+            await utterances.put(b"also include weather")
+            await asyncio.sleep(0.1)
+            await utterances.put(b"goodbye")
+
+        drv = asyncio.create_task(_driver())
+        await asyncio.wait_for(
+            run_voice_loop(
+                settings=settings,
+                agent=agent,  # type: ignore[arg-type]
+                stt=_FakeSTT(),  # type: ignore[arg-type]
+                tts=None,
+                listener=_FakeListener(utterances),  # type: ignore[arg-type]
+                thread_id="t-live",
+                verifier=None,
+            ),
+            timeout=5.0,
+        )
+        await drv
+        assert agent.injected_seen == ["also include weather"]
+
+    asyncio.run(_run())

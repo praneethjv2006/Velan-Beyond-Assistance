@@ -15,6 +15,7 @@ import uiautomation as auto
 from langchain_core.tools import BaseTool, tool
 from pycaw.pycaw import AudioUtilities
 
+from velan.agent.execution import sync_checkpoint_if_active
 from velan.tools.apps_web import _launch_app_sync, wait_and_focus_window_sync
 
 pyautogui.FAILSAFE = True
@@ -218,10 +219,12 @@ def _write_in_app_sync(
     new_document: bool = False,
 ) -> str:
     """Reuse an open app window (or open it the first time / when new_document=True) and append at the end."""
+    sync_checkpoint_if_active()
     focused = wait_and_focus_window_sync(app_name, timeout_s=0.35)
     was_already_open = focused is not None
 
     if not was_already_open:
+        sync_checkpoint_if_active()
         launch_msg = _launch_app_sync(app_name, wait_focus=False)
         if launch_msg.startswith("Could not find"):
             return launch_msg
@@ -229,10 +232,12 @@ def _write_in_app_sync(
         if not focused:
             return f"Opened {app_name}, but its window did not become ready in time to type."
     elif new_document:
+        sync_checkpoint_if_active()
         time.sleep(0.1)
         pyautogui.hotkey("ctrl", "n")
         time.sleep(0.25)
 
+    sync_checkpoint_if_active()
     time.sleep(0.15)
     _focus_editor_control_uia(focused)
 
@@ -246,8 +251,10 @@ def _write_in_app_sync(
     else:
         payload = text
 
+    sync_checkpoint_if_active()
     _paste_text_preserving_clipboard(payload)
     if press_enter:
+        sync_checkpoint_if_active()
         pyautogui.press("enter")
 
     action_word = "Appended" if continuing_existing else "Wrote"

@@ -21,7 +21,8 @@ def test_settings_paths_exist(tmp_path: Path) -> None:
     assert settings.data_dir.exists()
     assert settings.logs_dir.exists()
     assert settings.ollama_model == "qwen3.5:4b-q4_K_M"
-    assert settings.whisper_model_path.name == "ggml-tiny.en.bin"
+    assert settings.whisper_model_path.name == "ggml-base.en.bin"
+    assert settings.vad_model_path.name == "silero_vad.onnx"
     assert settings.piper_model_path.name == "en_US-bryce-medium.onnx"
 
 

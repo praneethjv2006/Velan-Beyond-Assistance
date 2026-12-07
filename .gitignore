@@ -4,8 +4,25 @@ __pycache__/
 *$py.class
 *.egg-info/
 .pytest_cache/
+.pytest_tmp/
 .venv/
 venv/
+
+# Model files & model directories (kept locally, not pushed to GitHub)
+*.ort
+*.onnx
+*.gguf
+*.bin
+*.npy
+models/
+/models
+velan/stt/models/
+velan/voice/models/
+
+# Voice enrollment data
+data/owner_voiceprint.npy
+data/owner_voiceprint_prototypes.npy
+data/voice_enrollment/
 
 # Environment & Runtime Data
 .env
@@ -14,6 +31,8 @@ logs/
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+chroma_db/
 *.wav
 !piper/test*.wav
 !whisper.cpp/samples/*.wav

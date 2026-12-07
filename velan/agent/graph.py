@@ -18,10 +18,17 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_ollama import ChatOllama
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from velan.agent.execution import (
+    ExecutionController,
+    OperationStoppedError,
+    checkpoint_if_active,
+    get_current_controller,
+)
 from velan.agent.fast_path import try_fast_path
 from velan.agent.prompts import build_system_prompt
 from velan.agent.state import VelanState
@@ -82,6 +89,7 @@ class VelanAgent:
         bundle = build_tool_bundle(settings, sqlite_store, semantic_store)
         self.tools = bundle.tools
         self.browser_manager = bundle.browser_manager
+        self.whatsapp_manager = bundle.whatsapp_manager
         self.tool_map = {t.name: t for t in self.tools}
 
         self.llm: BaseChatModel = llm or ChatOllama(
@@ -140,7 +148,114 @@ class VelanAgent:
         llm = self.llm
         bound_cache = self._bound_cache
 
-        async def agent_node(state: VelanState) -> dict[str, Any]:
+        async def _run_llm_with_live_steer(
+            sys_prompt: str,
+            local_window: list[AnyMessage],
+            tid: str,
+        ) -> tuple[AIMessage, list[HumanMessage]]:
+            ctrl = get_current_controller()
+            injected_humans: list[HumanMessage] = []
+
+            while True:
+                await checkpoint_if_active()
+                if ctrl is not None and ctrl.has_injected_messages():
+                    for txt in ctrl.drain_injected_messages():
+                        hm = HumanMessage(content=txt)
+                        injected_humans.append(hm)
+                        local_window.append(hm)
+                        if tid:
+                            await sqlite_store.log_turn(tid, "user", txt)
+
+                scoped_tools = select_tools_for_messages(local_window, tools)
+                if not scoped_tools:
+                    runner = llm
+                else:
+                    key = frozenset(t.name for t in scoped_tools)
+                    runner = bound_cache.get(key)
+                    if runner is None:
+                        runner = llm.bind_tools(scoped_tools)
+                        bound_cache[key] = runner
+
+                stream_iter = runner.astream([SystemMessage(content=sys_prompt), *local_window])
+                acc: Optional[AIMessageChunk] = None
+                steered = False
+                try:
+                    if ctrl is None:
+                        async for chunk in stream_iter:
+                            await checkpoint_if_active()
+                            acc = chunk if acc is None else acc + chunk
+                    else:
+                        while True:
+                            await checkpoint_if_active()
+                            if ctrl.has_injected_messages():
+                                steered = True
+                                break
+                            chunk_task = asyncio.create_task(anext(stream_iter))
+                            steer_task = asyncio.create_task(ctrl.wait_for_steer())
+                            try:
+                                done, pending = await asyncio.wait(
+                                    {chunk_task, steer_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for p in pending:
+                                    p.cancel()
+                                    try:
+                                        await p
+                                    except (asyncio.CancelledError, StopAsyncIteration):
+                                        pass
+                            except BaseException:
+                                for t in (chunk_task, steer_task):
+                                    if not t.done():
+                                        t.cancel()
+                                        try:
+                                            await t
+                                        except BaseException:
+                                            pass
+                                raise
+
+                            if steer_task in done or ctrl.has_injected_messages():
+                                if chunk_task in done and not chunk_task.cancelled():
+                                    try:
+                                        _ = chunk_task.result()
+                                    except StopAsyncIteration:
+                                        pass
+                                steered = True
+                                break
+
+                            try:
+                                chunk = chunk_task.result()
+                            except StopAsyncIteration:
+                                break
+                            acc = chunk if acc is None else acc + chunk
+                finally:
+                    aclose = getattr(stream_iter, "aclose", None)
+                    if aclose is not None:
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
+
+                if steered:
+                    continue
+
+                await checkpoint_if_active()
+                if ctrl is not None and ctrl.has_injected_messages():
+                    continue
+
+                response = (
+                    AIMessage(
+                        content=acc.content,
+                        tool_calls=list(acc.tool_calls or []),
+                        additional_kwargs=dict(acc.additional_kwargs or {}),
+                        response_metadata=dict(acc.response_metadata or {}),
+                    )
+                    if acc is not None
+                    else AIMessage(content="")
+                )
+                return response, injected_humans
+
+        async def agent_node(state: VelanState, config: RunnableConfig) -> dict[str, Any]:
+            await checkpoint_if_active()
             window = select_recent_window(state["messages"], settings.max_history_messages)
             latest_user_text = ""
             for msg in reversed(window):
@@ -155,17 +270,9 @@ class VelanAgent:
                 else []
             )
             sys_prompt = build_system_prompt(facts=facts, semantic_snippets=sem_hits)
-            scoped_tools = select_tools_for_messages(window, tools)
-            if not scoped_tools:
-                runner = llm
-            else:
-                key = frozenset(t.name for t in scoped_tools)
-                runner = bound_cache.get(key)
-                if runner is None:
-                    runner = llm.bind_tools(scoped_tools)
-                    bound_cache[key] = runner
-            response = await runner.ainvoke([SystemMessage(content=sys_prompt), *window])
-            return {"messages": [response]}
+            tid = str((config.get("configurable") or {}).get("thread_id", ""))
+            response, injected_humans = await _run_llm_with_live_steer(sys_prompt, list(window), tid)
+            return {"messages": [*injected_humans, response]}
 
         def route_after_agent(state: VelanState) -> Literal["safe_tools", "__end__"]:
             last = state["messages"][-1]
@@ -173,7 +280,8 @@ class VelanAgent:
                 return "safe_tools"
             return "__end__"
 
-        async def safe_tools_node(state: VelanState) -> dict[str, Any]:
+        async def safe_tools_node(state: VelanState, config: RunnableConfig) -> dict[str, Any]:
+            await checkpoint_if_active()
             last = state["messages"][-1]
             if not isinstance(last, AIMessage) or not last.tool_calls:
                 return {"messages": []}
@@ -213,11 +321,25 @@ class VelanAgent:
                 )
                 confirmed = _parse_confirmation(resume_val)
 
-            outputs: list[ToolMessage] = []
+            ctrl = get_current_controller()
+            tid = str((config.get("configurable") or {}).get("thread_id", ""))
+            outputs: list[AnyMessage] = []
+            steered_mid_batch = False
             for tc, decision in decisions:
+                await checkpoint_if_active()
                 t_name = tc["name"]
                 t_id = tc["id"]
                 t_args = tc.get("args") or {}
+
+                if steered_mid_batch:
+                    outputs.append(
+                        ToolMessage(
+                            content="Skipped remaining tool call due to new user message.",
+                            tool_call_id=t_id,
+                            name=t_name,
+                        )
+                    )
+                    continue
 
                 if decision.level == PermissionLevel.BLOCKED:
                     outputs.append(
@@ -253,11 +375,21 @@ class VelanAgent:
                 try:
                     result = await tool_obj.ainvoke(t_args)
                     content = str(result)
+                except (OperationStoppedError, asyncio.CancelledError):
+                    raise
                 except Exception as exc:
                     content = f"Tool '{t_name}' failed: {exc}"
 
                 outputs.append(ToolMessage(content=content, tool_call_id=t_id, name=t_name))
+                if ctrl is not None and ctrl.has_injected_messages():
+                    steered_mid_batch = True
 
+            await checkpoint_if_active()
+            if ctrl is not None and ctrl.has_injected_messages():
+                for txt in ctrl.drain_injected_messages():
+                    if tid:
+                        await sqlite_store.log_turn(tid, "user", txt)
+                    outputs.append(HumanMessage(content=txt))
             return {"messages": outputs}
 
         graph = StateGraph(VelanState)
@@ -284,6 +416,30 @@ class VelanAgent:
                 return msg.content.strip(), None
         return "Done.", None
 
+    async def _try_whatsapp_pending_choice(
+        self,
+        text: str,
+        tid: str,
+    ) -> Optional[str]:
+        """Resolve a pending WhatsApp top-2 contact selection directly without LLM delay."""
+        if not self.whatsapp_manager.has_pending():
+            return None
+        kind, cand = self.whatsapp_manager.resolve_user_choice(text)
+        if kind == "selected" and cand is not None:
+            reply = await self.whatsapp_manager.complete_pending_choice(cand)
+            await self.sqlite_store.log_turn(tid, "user", text)
+            await self.sqlite_store.log_turn(tid, "assistant", reply)
+            return reply
+        if kind == "cancel":
+            self.whatsapp_manager.clear()
+            reply = "Cancelled the WhatsApp message."
+            await self.sqlite_store.log_turn(tid, "user", text)
+            await self.sqlite_store.log_turn(tid, "assistant", reply)
+            return reply
+        # Unrelated new request -> clear stale pending selection and continue normally
+        self.whatsapp_manager.clear()
+        return None
+
     async def handle_user_input(
         self,
         text: str,
@@ -294,6 +450,10 @@ class VelanAgent:
         assert self._graph is not None
 
         tid = thread_id or self.settings.default_thread_id
+        wa_reply = await self._try_whatsapp_pending_choice(text, tid)
+        if wa_reply is not None:
+            return wa_reply, None
+
         fast_reply = await try_fast_path(text, self.tool_map, self.settings)
         if fast_reply is not None:
             await self.sqlite_store.log_turn(tid, "user", text)
@@ -325,64 +485,137 @@ class VelanAgent:
         await self.initialize()
         assert self._graph is not None
 
+        sentinel_sent = False
         tid = thread_id or self.settings.default_thread_id
-        fast_reply = await try_fast_path(text, self.tool_map, self.settings)
-        if fast_reply is not None:
+        try:
+            await checkpoint_if_active()
+            wa_reply = await self._try_whatsapp_pending_choice(text, tid)
+            if wa_reply is not None:
+                await sentence_queue.put(wa_reply)
+                await sentence_queue.put(None)
+                sentinel_sent = True
+                return wa_reply, None, True
+
+            fast_reply = await try_fast_path(text, self.tool_map, self.settings)
+            if fast_reply is not None:
+                await checkpoint_if_active()
+                await self.sqlite_store.log_turn(tid, "user", text)
+                await self.sqlite_store.log_turn(tid, "assistant", fast_reply)
+                await sentence_queue.put(fast_reply)
+                await sentence_queue.put(None)
+                sentinel_sent = True
+                return fast_reply, None, True
+
+            config = {"configurable": {"thread_id": tid}, "recursion_limit": 36}
             await self.sqlite_store.log_turn(tid, "user", text)
-            await self.sqlite_store.log_turn(tid, "assistant", fast_reply)
-            await sentence_queue.put(fast_reply)
-            await sentence_queue.put(None)
-            return fast_reply, None, True
 
-        config = {"configurable": {"thread_id": tid}, "recursion_limit": 36}
-        await self.sqlite_store.log_turn(tid, "user", text)
+            ctrl = get_current_controller()
+            seen_gen = ctrl.steer_generation if ctrl is not None else 0
+            pending_inputs: list[HumanMessage] = [HumanMessage(content=text)]
+            streamed_any = False
+            reply = ""
+            pending: Optional[dict[str, Any]] = None
 
-        buffer = ""
-        streamed_any = False
-        last_values: dict[str, Any] = {}
-
-        async for mode, data in self._graph.astream(
-            {"messages": [HumanMessage(content=text)]},
-            config=config,
-            stream_mode=["messages", "values"],
-        ):
-            if mode == "values":
-                last_values = data
-                continue
-
-            chunk, meta = data
-            if meta.get("langgraph_node") != "agent" or not isinstance(chunk, AIMessageChunk):
-                continue
-            if chunk.tool_call_chunks:
+            while True:
                 buffer = ""
-                continue
-            piece = chunk.content if isinstance(chunk.content, str) else ""
-            if not piece:
-                continue
+                last_values: dict[str, Any] = {}
 
-            buffer += piece
-            parts = _SENTENCE_SPLIT_RE.split(buffer)
-            if len(parts) > 1:
-                for sent in parts[:-1]:
-                    sent_clean = sent.strip()
-                    if sent_clean:
-                        await sentence_queue.put(sent_clean)
+                async for mode, data in self._graph.astream(
+                    {"messages": pending_inputs},
+                    config=config,
+                    stream_mode=["messages", "values"],
+                ):
+                    await checkpoint_if_active()
+                    if ctrl is not None and ctrl.steer_generation != seen_gen:
+                        seen_gen = ctrl.steer_generation
+                        buffer = ""
+                    if mode == "values":
+                        last_values = data
+                        continue
+
+                    chunk, meta = data
+                    if meta.get("langgraph_node") != "agent" or not isinstance(chunk, AIMessageChunk):
+                        continue
+                    if chunk.tool_call_chunks:
+                        buffer = ""
+                        continue
+                    piece = chunk.content if isinstance(chunk.content, str) else ""
+                    if not piece:
+                        continue
+
+                    buffer += piece
+                    parts = _SENTENCE_SPLIT_RE.split(buffer)
+                    if len(parts) > 1:
+                        for sent in parts[:-1]:
+                            sent_clean = sent.strip()
+                            if sent_clean:
+                                await checkpoint_if_active()
+                                if ctrl is not None and ctrl.has_injected_messages():
+                                    buffer = ""
+                                    break
+                                await sentence_queue.put(sent_clean)
+                                streamed_any = True
+                        else:
+                            buffer = parts[-1]
+
+                await checkpoint_if_active()
+                reply, pending = self._extract_reply(last_values)
+                if pending is None and ctrl is not None and ctrl.has_injected_messages():
+                    extra_texts = ctrl.drain_injected_messages()
+                    for et in extra_texts:
+                        await self.sqlite_store.log_turn(tid, "user", et)
+                    pending_inputs = [HumanMessage(content=et) for et in extra_texts]
+                    seen_gen = ctrl.steer_generation
+                    continue
+
+                if pending is None:
+                    leftover = buffer.strip()
+                    if leftover:
+                        await sentence_queue.put(leftover)
                         streamed_any = True
-                buffer = parts[-1]
+                    elif not streamed_any and reply:
+                        await sentence_queue.put(reply)
+                        streamed_any = True
+                    await self.sqlite_store.log_turn(tid, "assistant", reply)
+                break
 
-        reply, pending = self._extract_reply(last_values)
-        if pending is None:
-            leftover = buffer.strip()
-            if leftover:
-                await sentence_queue.put(leftover)
-                streamed_any = True
-            elif not streamed_any and reply:
-                await sentence_queue.put(reply)
-                streamed_any = True
-            await self.sqlite_store.log_turn(tid, "assistant", reply)
+            await sentence_queue.put(None)
+            sentinel_sent = True
+            return reply, pending, streamed_any
+        finally:
+            if not sentinel_sent:
+                sentence_queue.put_nowait(None)
 
-        await sentence_queue.put(None)
-        return reply, pending, streamed_any
+    async def cleanup_stopped_turn(self, thread_id: Optional[str] = None) -> None:
+        """Repair LangGraph checkpoint state if an operation was stopped mid-turn."""
+        if self._graph is None:
+            return
+        tid = thread_id or self.settings.default_thread_id
+        config = {"configurable": {"thread_id": tid}}
+        try:
+            state = await self._graph.aget_state(config)
+        except Exception as exc:
+            logger.debug("Unable to inspect graph state during stop cleanup: %s", exc)
+            return
+
+        values = state.values or {}
+        messages = values.get("messages") or []
+        updates: list[AnyMessage] = []
+        if messages:
+            last = messages[-1]
+            if isinstance(last, AIMessage) and last.tool_calls:
+                for tc in last.tool_calls:
+                    updates.append(
+                        ToolMessage(
+                            content="Action stopped by the user.",
+                            tool_call_id=tc["id"],
+                            name=tc["name"],
+                        )
+                    )
+        if updates or state.next:
+            updates.append(AIMessage(content="Stopped."))
+            await self._graph.aupdate_state(config, {"messages": updates}, as_node="agent")
+        await self.sqlite_store.log_turn(tid, "assistant", "Stopped.")
 
     async def resume_confirmation(
         self,
@@ -392,11 +625,13 @@ class VelanAgent:
         """Resume an interrupted graph turn with user confirmation or cancellation."""
         await self.initialize()
         assert self._graph is not None
+        await checkpoint_if_active()
 
         tid = thread_id or self.settings.default_thread_id
         config = {"configurable": {"thread_id": tid}, "recursion_limit": 36}
 
         result = await self._graph.ainvoke(Command(resume=approved), config=config)
+        await checkpoint_if_active()
         reply, pending = self._extract_reply(result)
         if pending is None:
             await self.sqlite_store.log_turn(tid, "assistant", reply)

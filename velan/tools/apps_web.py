@@ -19,6 +19,7 @@ import pygetwindow as gw
 import win32process
 from langchain_core.tools import BaseTool, tool
 
+from velan.agent.execution import sync_checkpoint_if_active
 from velan.config import VelanSettings
 from velan.tools.safety import is_protected_process, validate_http_url
 
@@ -145,6 +146,7 @@ def wait_and_focus_window_sync(
 
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        sync_checkpoint_if_active()
         target_pids = _matching_process_pids(app_name)
         best_win = None
         best_title = None
@@ -183,6 +185,7 @@ def wait_and_focus_window_sync(
 
 
 def _launch_app_sync(app_name: str, wait_focus: bool = True) -> str:
+    sync_checkpoint_if_active()
     key = app_name.strip().lower()
     candidates: Iterable[str] = APP_ALIASES.get(key, [app_name.strip()])
 

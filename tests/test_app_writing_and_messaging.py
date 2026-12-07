@@ -227,3 +227,157 @@ def test_whatsapp_deep_uia_contact_scoring() -> None:
     ]
     picked = _find_matching_contact_control(nodes, win_rect, "Mom")
     assert picked is exact_row
+
+
+def test_whatsapp_top2_candidates_and_choice_resolution(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, BaseMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from velan.agent.graph import VelanAgent
+    from velan.tools import messaging
+    from velan.tools.messaging import (
+        WhatsAppCandidate,
+        WhatsAppSessionManager,
+        _collect_top_whatsapp_candidates,
+    )
+
+    class FakeRect:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        def width(self) -> int:
+            return self.right - self.left
+
+        def height(self) -> int:
+            return self.bottom - self.top
+
+    win_rect = FakeRect(0, 0, 1200, 800)
+    search_rect = FakeRect(20, 85, 320, 120)
+    nodes = [
+        (10, SimpleNamespace(ControlTypeName="TextControl", Name="Chats", BoundingRectangle=FakeRect(20, 130, 120, 150))),
+        (11, SimpleNamespace(ControlTypeName="ListItemControl", Name="Manasa", BoundingRectangle=FakeRect(20, 160, 340, 210))),
+        (12, SimpleNamespace(ControlTypeName="TextControl", Name="10:30 AM", BoundingRectangle=FakeRect(280, 165, 335, 185))),
+        (11, SimpleNamespace(ControlTypeName="ListItemControl", Name="Manish Kumar", BoundingRectangle=FakeRect(20, 220, 340, 270))),
+        (11, SimpleNamespace(ControlTypeName="ListItemControl", Name="Third Contact", BoundingRectangle=FakeRect(20, 280, 340, 330))),
+        (15, SimpleNamespace(ControlTypeName="TextControl", Name="Right Pane", BoundingRectangle=FakeRect(700, 180, 900, 210))),
+    ]
+    cands = _collect_top_whatsapp_candidates(nodes, win_rect, "Manasar", search_box_rect=search_rect, limit=2)
+    assert [c.name for c in cands] == ["Manasa", "Manish Kumar"]
+
+    mgr = WhatsAppSessionManager()
+    mgr.pending = messaging.PendingWhatsAppSelection(
+        query="Manasar",
+        message="hello",
+        send=True,
+        candidates=cands,
+    )
+    assert mgr.resolve_user_choice("first") == ("selected", cands[0])
+    assert mgr.resolve_user_choice("the second one") == ("selected", cands[1])
+    assert mgr.resolve_user_choice("send to Manasa") == ("selected", cands[0])
+    assert mgr.resolve_user_choice("Manish") == ("selected", cands[1])
+    assert mgr.resolve_user_choice("cancel") == ("cancel", None)
+    assert mgr.resolve_user_choice("what is the weather") == ("unrelated", None)
+
+    # End-to-end agent turn -> disambiguate via "second" without extra LLM call
+    completed: list[tuple[str, str, str, bool]] = []
+
+    def _fake_search_with_candidates(
+        recipient: str,
+        message: str,
+        send: bool,
+        resolved_phone: str | None = None,
+        session_manager: WhatsAppSessionManager | None = None,
+    ) -> str:
+        assert session_manager is not None
+        session_manager.pending = messaging.PendingWhatsAppSelection(
+            query=recipient,
+            message=message,
+            send=send,
+            candidates=cands,
+        )
+        return (
+            "No exact match for 'Manasar'. Top WhatsApp results are: "
+            "1. Manasa, 2. Manish Kumar. Say the contact name, 'first', or 'second'."
+        )
+
+    def _fake_complete(cand: WhatsAppCandidate, orig_q: str, msg: str, send: bool) -> str:
+        completed.append((cand.name, orig_q, msg, send))
+        return f"Sent WhatsApp message to '{cand.name}'."
+
+    monkeypatch.setattr(messaging, "_send_whatsapp_sync", _fake_search_with_candidates)
+    monkeypatch.setattr(messaging, "_complete_whatsapp_candidate_sync", _fake_complete)
+
+    class _ScriptedWaModel(BaseChatModel):
+        responses: list[AIMessage]
+        idx: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "scripted-wa"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs) -> ChatResult:
+            out = self.responses[min(self.idx, len(self.responses) - 1)]
+            self.idx += 1
+            return ChatResult(generations=[ChatGeneration(message=out)])
+
+    llm = _ScriptedWaModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "send_whatsapp_message",
+                        "args": {"recipient": "Manasar", "message": "hello", "send": False},
+                        "id": "call_wa_1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(
+                content="I couldn't find an exact match for Manasar. The top 2 results are 1. Manasa and 2. Manish Kumar. Say the name, first, or second."
+            ),
+        ]
+    )
+
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        checkpoint_db_path=tmp_path / "data" / "cp.db",
+        memory_db_path=tmp_path / "data" / "mem.db",
+    )
+    settings.ensure_directories()
+
+    async def _run() -> None:
+        agent = VelanAgent(
+            settings,
+            SQLiteMemoryStore(settings.memory_db_path),
+            SemanticMemoryStore(settings.chroma_dir, enabled=False),
+            llm=llm,
+        )
+        q1: asyncio.Queue = asyncio.Queue()
+        reply1, pending1, _ = await agent.stream_user_input(
+            "Open WhatsApp and draft hello to Manasar",
+            sentence_queue=q1,
+            thread_id="wa-1",
+        )
+        assert pending1 is None
+        assert "Manasa" in reply1 and "Manish Kumar" in reply1
+        assert agent.whatsapp_manager.has_pending() is True
+
+        q2: asyncio.Queue = asyncio.Queue()
+        reply2, pending2, _ = await agent.stream_user_input(
+            "second",
+            sentence_queue=q2,
+            thread_id="wa-1",
+        )
+        assert pending2 is None
+        assert "Manish Kumar" in reply2
+        assert completed == [("Manish Kumar", "Manasar", "hello", False)]
+        assert agent.whatsapp_manager.has_pending() is False
+        await agent.close()
+
+    asyncio.run(_run())

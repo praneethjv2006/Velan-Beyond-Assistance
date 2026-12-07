@@ -17,7 +17,7 @@ from velan.tools.browser_agent import BrowserSessionManager, build_browser_tools
 from velan.tools.desktop_control import build_desktop_tools
 from velan.tools.files_system import build_files_system_tools
 from velan.tools.memory_tools import build_memory_tools
-from velan.tools.messaging import build_messaging_tools
+from velan.tools.messaging import WhatsAppSessionManager, build_messaging_tools
 
 BROWSER_TOOL_NAMES = {
     "web_find_official_site",
@@ -64,6 +64,7 @@ class ToolBundle:
 
     tools: list[BaseTool]
     browser_manager: BrowserSessionManager
+    whatsapp_manager: WhatsAppSessionManager
 
 
 def build_tool_bundle(
@@ -73,15 +74,16 @@ def build_tool_bundle(
 ) -> ToolBundle:
     """Create all tools and stateful managers."""
     browser_tools, browser_manager = build_browser_tools(settings)
+    messaging_tools, whatsapp_manager = build_messaging_tools(sqlite_store)
     tools = [
         *build_apps_web_tools(settings),
         *browser_tools,
         *build_desktop_tools(),
         *build_files_system_tools(settings),
         *build_memory_tools(sqlite_store, semantic_store),
-        *build_messaging_tools(sqlite_store),
+        *messaging_tools,
     ]
-    return ToolBundle(tools=tools, browser_manager=browser_manager)
+    return ToolBundle(tools=tools, browser_manager=browser_manager, whatsapp_manager=whatsapp_manager)
 
 
 def build_all_tools(

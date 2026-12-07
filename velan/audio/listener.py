@@ -8,6 +8,7 @@ from collections import deque
 from typing import Optional
 
 import numpy as np
+import sherpa_onnx
 import sounddevice as sd
 
 from velan.audio.wav_utils import (
@@ -27,11 +28,26 @@ _VELAN_PHONETIC_VARIANTS = (
     "valan",
     "veelan",
     "velon",
+    "velone",
+    "velam",
+    "veland",
+    "velin",
+    "verlan",
+    "vilan",
     "villain",
     "phelan",
+    "felan",
+    "fellan",
     "waylon",
+    "wailon",
+    "wellan",
+    "wellon",
+    "whelan",
+    "welen",
     "vaman",
     "veylan",
+    "bellen",
+    "balan",
 )
 
 
@@ -66,7 +82,7 @@ def extract_wake_command(transcript: str, wake_word: str = "velan") -> tuple[boo
 
 
 class VoiceListener:
-    """Async continuous microphone listener using adaptive RMS VAD."""
+    """Async continuous microphone listener using neural Silero VAD (with RMS VAD fallback)."""
 
     def __init__(self, settings: VelanSettings) -> None:
         self.settings = settings
@@ -76,6 +92,35 @@ class VoiceListener:
         self._paused = False
         self._actual_rate = settings.sample_rate
         self._noise_floor = settings.vad_min_rms * 0.6
+        self._silero_vad: Optional[sherpa_onnx.VoiceActivityDetector] = self._build_silero_vad()
+        self._silero_pending = np.empty(0, dtype=np.float32)
+        self._silero_pre_buffer: deque[np.ndarray] = deque(
+            maxlen=max(4, int(round(settings.vad_pre_buffer_s / (512.0 / 16000.0))))
+        )
+        self._silero_speech_chunks: list[np.ndarray] = []
+        self._silero_in_speech = False
+
+    def _build_silero_vad(self) -> Optional[sherpa_onnx.VoiceActivityDetector]:
+        vad_path = getattr(self.settings, "vad_model_path", None)
+        if vad_path is None or not vad_path.exists():
+            return None
+        try:
+            cfg = sherpa_onnx.VadModelConfig(
+                silero_vad=sherpa_onnx.SileroVadModelConfig(
+                    model=str(vad_path),
+                    threshold=float(getattr(self.settings, "silero_vad_threshold", 0.42)),
+                    min_silence_duration=float(self.settings.vad_silence_duration_s),
+                    min_speech_duration=float(self.settings.vad_min_speech_s),
+                    window_size=512,
+                    max_speech_duration=float(self.settings.vad_max_speech_s),
+                ),
+                sample_rate=16000,
+                num_threads=1,
+                debug=False,
+            )
+            return sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30.0)
+        except Exception:
+            return None
 
     @property
     def is_running(self) -> bool:
@@ -84,12 +129,19 @@ class VoiceListener:
     def set_paused(self, paused: bool) -> None:
         """Pause or resume capturing audio frames (used while TTS is speaking)."""
         self._paused = paused
-        if paused and self._queue is not None:
-            while not self._queue.empty():
-                try:
-                    self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+        if paused:
+            if self._silero_vad is not None:
+                self._silero_vad.reset()
+            self._silero_pending = np.empty(0, dtype=np.float32)
+            self._silero_pre_buffer.clear()
+            self._silero_speech_chunks.clear()
+            self._silero_in_speech = False
+            if self._queue is not None:
+                while not self._queue.empty():
+                    try:
+                        self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
 
     def _open_stream(self) -> sd.InputStream:
         device = self.settings.input_device
@@ -172,6 +224,90 @@ class VoiceListener:
             await self.start()
         assert self._queue is not None
 
+        if self._silero_vad is not None:
+            return await self._listen_utterance_silero(timeout=timeout)
+        return await self._listen_utterance_rms(timeout=timeout)
+
+    async def _listen_utterance_silero(self, timeout: float | None = None) -> bytes | None:
+        """Detect speech segments via Silero VAD while keeping a rolling pre-buffer so onset syllables are never clipped."""
+        assert self._queue is not None
+        assert self._silero_vad is not None
+        vad = self._silero_vad
+        while not vad.empty():
+            vad.pop()
+
+        loop = asyncio.get_running_loop()
+        deadline = (loop.time() + timeout) if timeout is not None else None
+        window = 512  # 32ms @ 16kHz
+        max_chunks = max(10, int(round(self.settings.vad_max_speech_s / (window / 16000.0))))
+
+        while True:
+            if self._paused:
+                vad.reset()
+                self._silero_pending = np.empty(0, dtype=np.float32)
+                self._silero_pre_buffer.clear()
+                self._silero_speech_chunks.clear()
+                self._silero_in_speech = False
+                await asyncio.sleep(0.05)
+                if deadline is not None and loop.time() >= deadline:
+                    return None
+                continue
+
+            wait_timeout = None
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0 and not self._silero_in_speech:
+                    return None
+                wait_timeout = max(0.05, remaining) if not self._silero_in_speech else 0.5
+
+            try:
+                raw = await asyncio.wait_for(self._queue.get(), timeout=wait_timeout)
+            except asyncio.TimeoutError:
+                if not self._silero_in_speech:
+                    return None
+                continue
+
+            mono = to_mono_float32(raw)
+            if self._actual_rate != 16000:
+                mono = resample_float32(mono, self._actual_rate, 16000)
+
+            self._silero_pending = (
+                np.concatenate([self._silero_pending, mono]) if self._silero_pending.size else mono
+            )
+            while len(self._silero_pending) >= window:
+                chunk = self._silero_pending[:window]
+                self._silero_pending = self._silero_pending[window:]
+                vad.accept_waveform(chunk.tolist())
+                detected = vad.is_speech_detected()
+
+                if not self._silero_in_speech:
+                    self._silero_pre_buffer.append(chunk)
+                    if detected or not vad.empty():
+                        self._silero_in_speech = True
+                        self._silero_speech_chunks = list(self._silero_pre_buffer)
+                        self._silero_pre_buffer.clear()
+                        if not vad.empty() and not detected:
+                            while not vad.empty():
+                                vad.pop()
+                            combined = np.concatenate(self._silero_speech_chunks)
+                            self._silero_speech_chunks.clear()
+                            self._silero_in_speech = False
+                            pcm16 = float32_to_pcm16(combined)
+                            return encode_wav_bytes(pcm16, sample_rate=16000, channels=1)
+                else:
+                    self._silero_speech_chunks.append(chunk)
+                    if not detected or not vad.empty() or len(self._silero_speech_chunks) >= max_chunks:
+                        while not vad.empty():
+                            vad.pop()
+                        combined = np.concatenate(self._silero_speech_chunks)
+                        self._silero_speech_chunks.clear()
+                        self._silero_in_speech = False
+                        pcm16 = float32_to_pcm16(combined)
+                        return encode_wav_bytes(pcm16, sample_rate=16000, channels=1)
+
+    async def _listen_utterance_rms(self, timeout: float | None = None) -> bytes | None:
+        """Fallback energy-based adaptive RMS VAD."""
+        assert self._queue is not None
         block_s = self.settings.block_duration_ms / 1000.0
         pre_blocks = max(1, int(round(self.settings.vad_pre_buffer_s / block_s)))
         silence_blocks_limit = max(1, int(round(self.settings.vad_silence_duration_s / block_s)))
@@ -183,6 +319,7 @@ class VoiceListener:
         in_speech = False
         silence_blocks = 0
         speech_blocks = 0
+        voiced_blocks = 0
 
         loop = asyncio.get_running_loop()
         deadline = (loop.time() + timeout) if timeout is not None else None
@@ -194,6 +331,7 @@ class VoiceListener:
                 in_speech = False
                 silence_blocks = 0
                 speech_blocks = 0
+                voiced_blocks = 0
                 await asyncio.sleep(0.05)
                 if deadline is not None and loop.time() >= deadline:
                     return None
@@ -232,22 +370,25 @@ class VoiceListener:
                     speech_chunks.extend(pre_buffer)
                     pre_buffer.clear()
                     speech_blocks = 1
+                    voiced_blocks = 1
                     silence_blocks = 0
             else:
                 speech_chunks.append(mono)
                 speech_blocks += 1
                 if rms >= threshold * 0.75:
                     silence_blocks = 0
+                    voiced_blocks += 1
                 else:
                     silence_blocks += 1
 
                 if silence_blocks >= silence_blocks_limit or speech_blocks >= max_speech_blocks:
-                    if speech_blocks >= min_speech_blocks:
+                    if voiced_blocks >= min_speech_blocks:
                         combined = np.concatenate(speech_chunks)
                         pcm16 = float32_to_pcm16(combined)
                         return encode_wav_bytes(pcm16, sample_rate=self.settings.sample_rate, channels=1)
-                    # Too short (likely a cough/click); reset and keep listening
+                    # Too short (likely a cough/click/transient); reset and keep listening
                     speech_chunks.clear()
                     in_speech = False
                     silence_blocks = 0
                     speech_blocks = 0
+                    voiced_blocks = 0

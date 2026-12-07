@@ -79,11 +79,22 @@ class PiperTTS:
         )
         self._sample_rate: int = int(getattr(self._voice.config, "sample_rate", 22050))
         self._stop_event = threading.Event()
+        self._queue_resume_event = threading.Event()
+        self._queue_resume_event.set()
         self._speak_lock = asyncio.Lock()
+
+    def pause_queue(self) -> None:
+        """Pause queued sentence playback (without blocking status announcements)."""
+        self._queue_resume_event.clear()
+
+    def resume_queue(self) -> None:
+        """Resume queued sentence playback."""
+        self._queue_resume_event.set()
 
     def stop_speaking(self) -> None:
         """Signal any active audio playback to stop immediately."""
         self._stop_event.set()
+        self._queue_resume_event.set()
 
     def _synthesize_pcm_sync(self, text: str) -> tuple[bytes, int, int]:
         spoken = clean_text_for_speech(text)
@@ -110,8 +121,17 @@ class PiperTTS:
             wf.writeframes(pcm)
         return buf.getvalue()
 
-    def _write_pcm_to_stream(self, stream: sd.OutputStream, pcm: bytes, sample_rate: int, channels: int) -> None:
+    def _write_pcm_to_stream(
+        self,
+        stream: sd.OutputStream,
+        pcm: bytes,
+        sample_rate: int,
+        channels: int,
+        respect_queue_pause: bool = False,
+    ) -> None:
         if not pcm or self._stop_event.is_set():
+            return
+        if respect_queue_pause and not self._queue_resume_event.is_set():
             return
         audio = np.frombuffer(pcm, dtype="<i2")
         if channels > 1:
@@ -120,6 +140,8 @@ class PiperTTS:
         chunk_frames = max(512, sample_rate // 15)  # ~66ms slices for responsive stop()
         for idx in range(0, len(audio), chunk_frames):
             if self._stop_event.is_set():
+                break
+            if respect_queue_pause and not self._queue_resume_event.is_set():
                 break
             stream.write(np.ascontiguousarray(audio[idx : idx + chunk_frames]))
 
@@ -181,44 +203,68 @@ class PiperTTS:
         on_end: Optional[Callable[[], None]] = None,
     ) -> None:
         """Consume streamed sentences from an asyncio.Queue and play continuously with pre-synthesis."""
-        async with self._speak_lock:
-            self._stop_event.clear()
+        self._stop_event.clear()
+        started = False
+        stream: Optional[sd.OutputStream] = None
+        synth_task: Optional[asyncio.Task[tuple[bytes, int, int]]] = None
+
+        async def _close_stream_if_open() -> None:
+            nonlocal stream, started
+            if stream is not None:
+                await asyncio.to_thread(stream.stop)
+                await asyncio.to_thread(stream.close)
+                stream = None
+            if started and on_end is not None:
+                on_end()
             started = False
-            stream: Optional[sd.OutputStream] = None
-            synth_task: Optional[asyncio.Task[tuple[bytes, int, int]]] = None
 
-            try:
-                while True:
-                    if synth_task is None:
-                        sentence = await sentence_queue.get()
-                        if sentence is None:
-                            break
-                        cleaned = clean_text_for_speech(sentence)
-                        if not cleaned:
-                            continue
-                        synth_task = asyncio.create_task(
-                            asyncio.to_thread(self._synthesize_pcm_sync, cleaned)
-                        )
+        try:
+            while True:
+                while not self._queue_resume_event.is_set() and not self._stop_event.is_set():
+                    await asyncio.sleep(0.05)
+                if self._stop_event.is_set():
+                    break
 
-                    pcm, rate, channels = await synth_task
-                    synth_task = None
+                if synth_task is None:
+                    sentence = await sentence_queue.get()
+                    if sentence is None or self._stop_event.is_set():
+                        break
+                    cleaned = clean_text_for_speech(sentence)
+                    if not cleaned:
+                        continue
+                    synth_task = asyncio.create_task(
+                        asyncio.to_thread(self._synthesize_pcm_sync, cleaned)
+                    )
 
-                    # Peek next sentence immediately to overlap synthesis with playback!
-                    try:
-                        next_sentence = sentence_queue.get_nowait()
-                        if next_sentence is None:
-                            # Put sentinel back so loop exits after playing current audio
-                            sentence_queue.put_nowait(None)
-                        else:
-                            next_cleaned = clean_text_for_speech(next_sentence)
-                            if next_cleaned:
-                                synth_task = asyncio.create_task(
-                                    asyncio.to_thread(self._synthesize_pcm_sync, next_cleaned)
-                                )
-                    except asyncio.QueueEmpty:
-                        pass
+                pcm, rate, channels = await synth_task
+                synth_task = None
 
-                    if not pcm or self._stop_event.is_set():
+                # Peek next sentence immediately to overlap synthesis with playback!
+                try:
+                    next_sentence = sentence_queue.get_nowait()
+                    if next_sentence is None:
+                        # Put sentinel back so loop exits after playing current audio
+                        sentence_queue.put_nowait(None)
+                    else:
+                        next_cleaned = clean_text_for_speech(next_sentence)
+                        if next_cleaned:
+                            synth_task = asyncio.create_task(
+                                asyncio.to_thread(self._synthesize_pcm_sync, next_cleaned)
+                            )
+                except asyncio.QueueEmpty:
+                    pass
+
+                while not self._queue_resume_event.is_set() and not self._stop_event.is_set():
+                    await asyncio.sleep(0.05)
+
+                if not pcm or self._stop_event.is_set():
+                    continue
+
+                async with self._speak_lock:
+                    if self._stop_event.is_set():
+                        break
+                    if not self._queue_resume_event.is_set():
+                        await _close_stream_if_open()
                         continue
 
                     if not started:
@@ -237,12 +283,10 @@ class PiperTTS:
                         )
                         await asyncio.to_thread(stream.start)
 
-                    await asyncio.to_thread(self._write_pcm_to_stream, stream, pcm, rate, channels)
-            finally:
-                if synth_task is not None and not synth_task.done():
-                    synth_task.cancel()
-                if stream is not None:
-                    await asyncio.to_thread(stream.stop)
-                    await asyncio.to_thread(stream.close)
-                if started and on_end is not None:
-                    on_end()
+                    await asyncio.to_thread(self._write_pcm_to_stream, stream, pcm, rate, channels, True)
+                    if not self._queue_resume_event.is_set():
+                        await _close_stream_if_open()
+        finally:
+            if synth_task is not None and not synth_task.done():
+                synth_task.cancel()
+            await _close_stream_if_open()

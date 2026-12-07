@@ -23,10 +23,19 @@ SAMPLE_RATE = 16000
 DURATION = 5
 NUM_SAMPLES = 5
 
+SAMPLE_PROMPTS = [
+    "Hey Velan, open WhatsApp and check my messages.",
+    "Velan, open YouTube and play my favorite music.",
+    "Hey Velan, what is my CPU and RAM usage right now?",
+    "Velan... pause... continue... stop!",
+    "Hey Velan, open Notepad and write a quick reminder.",
+]
+
 
 def record_sample(sample_number: int, output_dir: Path) -> bool:
+    prompt_hint = SAMPLE_PROMPTS[(sample_number - 1) % len(SAMPLE_PROMPTS)]
     print(f"\nRecording {sample_number}/{NUM_SAMPLES}")
-    print("Speak naturally for 5 seconds...")
+    print(f"Speak naturally at your normal mic distance (~5s), e.g.: \"{prompt_hint}\"")
 
     time.sleep(1)
 
@@ -107,3 +116,10 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+#open whatsapp and send hell to thakadu meena
+#open youtube and play veera song in telugu
+#open bookmyshow and search for movies in tadipatri
+#hello velan this is praneeth
+#open notepad and write a note to buy groceries

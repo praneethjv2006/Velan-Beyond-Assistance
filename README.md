@@ -80,6 +80,9 @@ Copy `.env.example` to `.env` if you want to customize wake word, VAD sensitivit
 - **Voice mode (default, with `"Velan"` wake word + 20s follow-up window):**
   ```powershell
   .\run_velan.ps1
+  # or explicitly:
+  .\run_velan.ps1 -Voice
+  .\run_velan.ps1 -Mode voice
   ```
 - **Voice mode without wake word (continuous direct conversation):**
   ```powershell
@@ -87,8 +90,12 @@ Copy `.env.example` to `.env` if you want to customize wake word, VAD sensitivit
   ```
 - **Text CLI mode (great for testing without a mic):**
   ```powershell
+  .\run_velan.ps1 -Text
+  # or:
   .\run_velan.ps1 -Mode text
   ```
+- **Live execution control while operations run:**
+  Velan continues listening while executing tasks. Say (or type in text mode) `pause`, `pause velan`, `wait`, or `wait velan` to pause; `continue`, `continue velan`, or `resume` to resume; and `stop`, `stop velan`, or `cancel` to stop the active operation.
 - **Start a fresh conversation thread (keeps long-term facts in SQLite):**
   ```powershell
   C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m velan.main --new-session
