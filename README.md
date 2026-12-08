@@ -1,152 +1,178 @@
-# Velan — Local Voice-Controlled Windows AI Assistant
+# Velan — Local Windows Voice AI Assistant
 
-A 100% local, privacy-preserving Windows voice assistant powered by **Qwen 3.5 4B (Q4)** via Ollama, **whisper.cpp** (`ggml-tiny.en.bin`), **Piper TTS** (`en_US-bryce-medium.onnx`), **LangGraph** with **SQLite Checkpointer**, and Windows desktop automation (`PyAutoGUI`, `pycaw`, `PyGetWindow`, `psutil`, `Send2Trash`).
+Velan is a local, privacy-focused Windows AI assistant. It listens to your voice, verifies that it is really you speaking, runs desktop/browser tasks, remembers facts in SQLite, and searches Google AI Mode (with web fallback) when it needs live info — all tuned to run smoothly on CPU with 16 GB RAM.
 
-## Architecture & Folder Structure
+---
+
+## Models Used
+
+- **LLM:** `qwen3.5:4b-q4_K_M` via local **Ollama** (handles reasoning, tool calling, and answers).
+- **Speech-to-Text (STT):** **Moonshine v2 Base Quantized** (`sherpa-onnx-moonshine-base-en-quantized-2026-02-27`, fast primary ONNX model) + **`whisper.cpp`** (`ggml-base.en.bin` via warm `whisper-server.exe` / `whisper-cli.exe` fallback).
+- **Voice Activity Detection (VAD):** **Silero VAD** (`silero_vad.onnx`) to detect real speech vs. background noise.
+- **Speaker Verification:** **3D-Speaker CAM++** (`3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`) to allow only the enrolled owner's voice.
+- **Text-to-Speech (TTS):** **Piper TTS** (`en_US-bryce-medium.onnx`) for fast offline voice replies.
+
+---
+
+## Tech Stack
+
+- **Core & Agent:** Python 3.12, LangGraph (`StateGraph` + `AsyncSqliteSaver`), LangChain Ollama, Pydantic Settings.
+- **Audio & Voice:** `sounddevice`, `soundfile`, `sherpa-onnx`, `piper-tts`, `whisper.cpp`, `numpy`.
+- **Memory & Storage:** SQLite (WAL mode for conversation checkpoints & remembered facts), optional ChromaDB (`VELAN_ENABLE_SEMANTIC_MEMORY=true`).
+- **Windows Automation:** `PyAutoGUI`, `PyGetWindow`, `pycaw` (volume), `psutil`, `Send2Trash` (safe delete), `uiautomation` (WhatsApp Desktop UI).
+- **Web & Search:** Playwright (Chrome/Edge), Google AI Mode (`udm=50`), `httpx`, `ddgs`.
+- **CLI & Tests:** `rich`, `pytest`.
+
+---
+
+## Key Features
+
+- **Owner-Only Voice Gate:** Ignores background voices and only responds when your enrolled voiceprint matches.
+- **Real-Time Voice Control:** While Velan is running a task, say `pause` / `wait` to pause, `continue` / `resume` to continue, or `stop` / `cancel` to abort immediately.
+- **Live Speech Injection:** If you speak new instructions while Velan is already working, it adds them directly to the current run instead of waiting until the end.
+- **WhatsApp Top-2 Matching:** When sending a WhatsApp message, if a contact name is ambiguous, Velan reads out the top 1–2 matches and lets you pick `"first"`, `"second"`, or the contact name before confirming send.
+- **Google AI Mode + Backup Search:** Uses Google AI Mode (including follow-ups) for live questions, with automatic parallel fallback to regular web search and page extraction if blocked or unavailable.
+- **4-Level Safety Policy (`velan/tools/safety.py`):**
+  - **SAFE:** Read-only checks (system info, files, volume, windows, web search).
+  - **MODERATE:** Auto-approved reversible actions (opening apps, setting volume, saving facts).
+  - **DESTRUCTIVE:** Pauses with LangGraph `interrupt()` and asks `"yes"` / `"no"` (closing apps/windows, deleting to Recycle Bin, overwriting files, dangerous hotkeys, forgetting facts).
+  - **BLOCKED:** Never touches critical Windows/Ollama processes or system folders (`C:\Windows`, `C:\Program Files`, etc.).
+
+---
+
+## Setup (First Time)
+
+1. **Install Python 3.12** (if MSYS2 Python is earlier on `PATH`, use the full Python 3.12 path or `.\run_velan.ps1`).
+2. **Pull the Ollama model:**
+   ```powershell
+   ollama pull qwen3.5:4b-q4_K_M
+   ollama list
+   ```
+3. **Install dependencies:**
+   ```powershell
+   C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m pip install -r D:\Velan\requirements.txt
+   ```
+4. **Optional `.env`:** Copy `.env.example` to `.env` if you want to tweak wake word, thresholds, threads, or paths.
+5. **Enroll your voice (recommended before first voice run):**
+   ```powershell
+   C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m velan.main --enroll-voice
+   ```
+   *Records 5 short mic samples and saves `data/owner_voiceprint.npy` so Velan recognizes your voice.*
+
+---
+
+## How to Run (and What Each Command Means)
+
+Run all commands from `D:\Velan`:
+
+- **Standard Voice Mode (default):**
+  ```powershell
+  .\run_velan.ps1
+  # same as: .\run_velan.ps1 -Voice  or  .\run_velan.ps1 -Mode voice
+  ```
+  *Starts mic listening with the `"velan"` wake word (+ 20s follow-up window), speaker verification, and Piper voice output.*
+
+- **Text Mode (no microphone needed):**
+  ```powershell
+  .\run_velan.ps1 -Text
+  # same as: .\run_velan.ps1 -Mode text
+  ```
+  *Lets you type commands in the terminal — great for quick testing.*
+
+- **Hands-Free Without Wake Word:**
+  ```powershell
+  .\run_velan.ps1 -NoWakeWord
+  ```
+  *Listens continuously so you don't have to say `"velan"` before every command.*
+
+- **Skip Speaker Verification:**
+  ```powershell
+  .\run_velan.ps1 -NoSpeakerVerify
+  ```
+  *Lets any speaker talk to Velan (turns off the owner voiceprint check).*
+
+- **Silent Output (No Voice Reply):**
+  ```powershell
+  .\run_velan.ps1 -NoTTS
+  ```
+  *Prints replies in the terminal only without speaking via Piper TTS.*
+
+- **Use a Specific Thread or Fresh Session:**
+  ```powershell
+  .\run_velan.ps1 -Thread study-notes
+  ```
+  *Resumes or creates a named conversation thread (default is `velan-main`).*
+  ```powershell
+  C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m velan.main --new-session
+  ```
+  *Starts a brand-new chat history while still keeping your saved long-term facts in SQLite.*
+
+- **Re-enroll Your Voice Anytime:**
+  ```powershell
+  C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m velan.main --enroll-voice
+  ```
+  *Replaces your stored voiceprint if you change mics or want better accuracy.*
+
+---
+
+## Important Optimizations (Why It Feels Fast on CPU)
+
+- **Audio & Voice Pipeline:**
+  - **Silero VAD + Pre-Buffer:** Processes `20 ms` mic frames with a `0.42 s` pre-buffer (so the start of words isn't cut off) and `0.42 s` end-silence hang time to react quickly after you stop talking.
+  - **Moonshine v2 + Warm Whisper Fallback:** Moonshine v2 quantized ONNX transcribes locally with 4 threads; if falling back to `whisper.cpp`, a persistent `whisper-server.exe` stays loaded in RAM with greedy decoding (`-bo 1 -bs 1`, `8` threads).
+  - **Fast Speaker Gate:** CAM++ ONNX checks speaker similarity on CPU in ~30–75 ms before invoking the LLM.
+
+- **LLM Speed & Tool Scoping (`registry.py`, `fast_path.py`, `graph.py`):**
+  - **Zero-LLM Fast Path:** Common commands (time, volume, media keys, opening known apps/sites, quick YouTube/Google searches) run directly in milliseconds without calling Ollama.
+  - **Smart Tool Binding:** Casual chat binds `0` tools; focused tasks (like web search or files) bind only the few matching tools (e.g., `4` tools for online search instead of all tools), cutting CPU prompt-prefill time.
+  - **KV-Cache & Streaming:** Keeps a stable system prompt prefix, disables slow reasoning mode (`num_ctx=3072`, `num_predict=160`, `num_thread=8`), pre-warms Ollama in parallel during startup, and streams finished sentences into Piper TTS while the LLM is still generating.
+
+- **Google AI Mode & Web Search (`browser_agent.py`, `web_verifier.py`):**
+  - **Lightweight Polling:** Uses a tiny `_PROBE_AI_MODE_JS` check every `0.15 s` (up to `6.0 s`) while AI Mode streams instead of serializing the whole DOM on every tick, and extracts cleanly once stabilized.
+  - **Speculative Parallel Fallback:** Starts `fallback_web_search_and_extract` (pooled `httpx` Bing + `ddgs` fallback) in parallel and cancels it if AI Mode succeeds — so fallback adds zero extra wait if AI Mode blocks or times out.
+  - **Compact Context for Qwen 3.5 4B:** Strips Google nav chrome, caps AI Mode output (`950` chars, max `2` links), and trims fallback pages (`3` candidates, `600` chars each) so the LLM summarizes quickly.
+
+- **System & Memory (`sqlite_store.py`, `apps_web.py`, `files_system.py`):**
+  - Persistent SQLite WAL connection + in-memory fact cache, one-time Start Menu `.lnk` shortcut cache, and primed `psutil` CPU stats.
+
+---
+
+## Running Tests
+
+Run the full offline/mocked test suite (without requiring a live Ollama model server):
+
+```powershell
+C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m pytest tests -k "not live_ollama" -v
+```
+
+Run everything including the live Ollama integration test (make sure `ollama` is running):
+
+```powershell
+C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m pytest tests -v
+```
+
+---
+
+## Project Structure
 
 ```text
 D:\Velan\
 ├── velan\
-│   ├── __init__.py
-│   ├── config.py                  # Pydantic settings, paths, 16 GB RAM CPU tuning
-│   ├── main.py                    # Async voice & text CLI loops + preflight checks
-│   ├── audio\
-│   │   ├── listener.py            # Continuous mic input, adaptive RMS VAD, wake word
-│   │   └── wav_utils.py           # Mono/16kHz resampling and PCM16 WAV helpers
-│   ├── stt\
-│   │   └── whisper_stt.py         # Persistent whisper-server.exe + greedy CLI fallback
-│   ├── tts\
-│   │   └── piper_tts.py           # In-process PiperVoice with chunk/sentence streaming
-│   ├── voice\
-│   │   ├── enroll_voice.py        # Records 5 voice samples & builds owner_voiceprint.npy
-│   │   └── speaker_verifier.py    # 3D-Speaker CAM++ ONNX owner-only voice gate (~30-75ms CPU)
-│   ├── memory\
-│   │   ├── sqlite_store.py        # Persistent WAL SQLite connection + fact cache
-│   │   └── semantic_store.py      # Optional ChromaDB vector memory (lazy-loaded)
-│   ├── tools\
-│   │   ├── safety.py              # SAFE / MODERATE / DESTRUCTIVE / BLOCKED policy
-│   │   ├── apps_web.py            # Open/close apps (cached Start Menu), websites, YouTube
-│   │   ├── web_verifier.py        # Official-website search & domain verification
-│   │   ├── browser_agent.py       # Playwright Chrome/Edge interactive DOM navigation & filters
-│   │   ├── desktop_control.py     # Keyboard, mouse, volume (pycaw), media keys, windows, write_in_app
-│   │   ├── messaging.py           # WhatsApp Desktop UIA contact search, draft & confirmed send
-│   │   ├── files_system.py        # Files/folders (Recycle Bin via Send2Trash), sys info
-│   │   ├── memory_tools.py        # remember_fact, recall_facts, forget_fact
-│   │   └── registry.py            # Context-aware tool subsetting for low-latency CPU prefill
-│   └── agent\
-│       ├── state.py               # VelanState TypedDict
-│       ├── prompts.py             # Compact voice-friendly prompt + dynamic memory
-│       ├── fast_path.py           # Zero-LLM fast-path for safe single-step commands
-│       └── graph.py               # LangGraph StateGraph, AsyncSqliteSaver, streaming & warmup
-├── tests\
-│   ├── test_config_and_safety.py
-│   ├── test_fast_path.py
-│   ├── test_main.py
-│   ├── test_stt_tts.py
-│   ├── test_memory.py
-│   ├── test_tools.py
-│   └── test_agent_integration.py
-├── piper\voices\                  # en_US-bryce-medium.onnx (+ .json)
-├── whisper.cpp\                   # Built whisper-cli.exe + ggml-tiny.en.bin
-├── data\                          # Runtime SQLite DBs (created automatically)
-├── logs\                          # Runtime logs (created automatically)
+│   ├── config.py                  # Pydantic settings, paths, CPU tuning
+│   ├── main.py                    # CLI flags, parallel startup, voice & text loops
+│   ├── audio\                     # Mic capture, Silero VAD, WAV resampling
+│   ├── voice\                     # Voice enrollment & CAM++ speaker verifier
+│   ├── stt\                       # Moonshine v2 ONNX + whisper.cpp server/CLI
+│   ├── tts\                       # Streaming Piper TTS playback
+│   ├── memory\                    # SQLite fact memory + optional ChromaDB
+│   ├── tools\                     # Safety policy, apps, desktop, WhatsApp, web & AI Mode
+│   └── agent\                     # LangGraph agent, fast-path, prompts, execution control
+├── tests\                         # Pytest unit & integration tests
+├── piper\voices\                  # Piper voice models (.onnx + .json)
+├── whisper.cpp\                   # whisper.cpp binaries & model
+├── data\                          # SQLite DBs & voiceprint (auto-created)
+├── logs\                          # Runtime logs (auto-created)
 ├── requirements.txt
 ├── .env.example
-└── run_velan.ps1
+└── run_velan.ps1                  # PowerShell launcher script
 ```
-
-## Windows Setup Instructions
-
-### 1. Prerequisites
-- **Python 3.12** (`C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe`)
-  > **Note:** If MSYS2 Python appears earlier on your `PATH`, launch with the Python 3.12 path above or via `.\run_velan.ps1`.
-- **Ollama** installed and running locally with Qwen 3.5 4B Q4 pulled:
-  ```powershell
-  ollama pull qwen3.5:4b-q4_K_M
-  ollama list
-  ```
-- **whisper.cpp** built at `D:\Jarvis\whisper.cpp\build\bin\whisper-cli.exe` with model `D:\Jarvis\whisper.cpp\ggml-tiny.en.bin`.
-- **Piper voice** at `D:\Jarvis\piper\voices\en_US-bryce-medium.onnx` and `.onnx.json`.
-
-### 2. Install Python Dependencies
-```powershell
-C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m pip install -r D:\Jarvis\requirements.txt
-```
-
-### 3. Configure Environment (Optional)
-Copy `.env.example` to `.env` if you want to customize wake word, VAD sensitivity, thread count, or enable optional ChromaDB semantic memory (`VELAN_ENABLE_SEMANTIC_MEMORY=true` after `pip install chromadb`).
-
-### 4. Run Velan
-- **Voice mode (default, with `"Velan"` wake word + 20s follow-up window):**
-  ```powershell
-  .\run_velan.ps1
-  # or explicitly:
-  .\run_velan.ps1 -Voice
-  .\run_velan.ps1 -Mode voice
-  ```
-- **Voice mode without wake word (continuous direct conversation):**
-  ```powershell
-  .\run_velan.ps1 -NoWakeWord
-  ```
-- **Text CLI mode (great for testing without a mic):**
-  ```powershell
-  .\run_velan.ps1 -Text
-  # or:
-  .\run_velan.ps1 -Mode text
-  ```
-- **Live execution control while operations run:**
-  Velan continues listening while executing tasks. Say (or type in text mode) `pause`, `pause velan`, `wait`, or `wait velan` to pause; `continue`, `continue velan`, or `resume` to resume; and `stop`, `stop velan`, or `cancel` to stop the active operation.
-- **Start a fresh conversation thread (keeps long-term facts in SQLite):**
-  ```powershell
-  C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m velan.main --new-session
-  ```
-- **Speaker verification & voice enrollment:**
-  ```powershell
-  # Run Velan with owner-only speaker verification active
-  .\run_velan.ps1
-
-  # Re-enroll your voice anytime
-  C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m velan.main --enroll-voice
-
-  # Temporarily bypass speaker verification
-  .\run_velan.ps1 --no-speaker-verify
-  ```
-
-## Safety & Permissions
-
-Velan classifies every tool call in `velan/tools/safety.py`:
-- **SAFE**: Read-only queries (`get_system_info`, `list_directory`, `read_text_file`, `get_volume`, `list_windows`, `recall_facts`, web searches).
-- **MODERATE**: Reversible desktop/file actions (`open_application`, `set_volume`, `create_folder`, `remember_fact`).
-- **DESTRUCTIVE (Requires Confirmation)**: Closing apps (`close_application`), closing windows, moving files to Recycle Bin (`delete_to_recycle_bin`), overwriting files, dangerous hotkeys (`alt+f4`), or forgetting stored facts. LangGraph pauses with `interrupt()` and asks you `"yes"` or `"no"` before running.
-- **BLOCKED**: Terminating critical Windows/Ollama processes or modifying `C:\Windows`, `C:\Program Files`, or drive roots.
-
-## Running Tests
-```powershell
-C:\Users\1pran\AppData\Local\Programs\Python\Python312\python.exe -m pytest D:\Jarvis\tests -v
-```
-
-## Latency & Performance Optimizations
-
-Every stage of the pipeline is tuned for low-latency local CPU execution within 16 GB RAM:
-
-1. **Speech-to-Text (`whisper.cpp` — 2,410 ms → 831 ms on a 2 s clip, ~2.9× faster)**
-   - Runs a persistent `whisper-server.exe` (`VELAN_WHISPER_MODE=server`) over a pooled keep-alive `httpx.AsyncClient` so the 77 MB `ggml-tiny.en.bin` model stays warm in RAM with zero temp-file disk I/O (falling back automatically to `whisper-cli.exe`).
-   - Uses greedy decoding (`-bo 1 -bs 1`), 8 threads (`-t 8`), and a bounded audio encoder context (`-ac 512` for utterances up to ~10 s, automatically switching to `-ac 0` in CLI fallback for longer audio files).
-   - Tuned VAD hangover silence (`VELAN_VAD_SILENCE_DURATION_S=0.55`, 20 ms blocks) to cut ~350 ms of dead wait after speech stops.
-
-2. **Web Search & Official-Site Verification (`web_verifier.py` — 22,184 ms → 1,770 ms, ~12.5× faster)**
-   - Replaced sequential multi-engine `DDGS` fallback chains (which triggered ~12.6 s third-party timeouts) with a single pooled keep-alive `httpx.AsyncClient` Bing HTML query (`_bing_html_search`) that decodes `u=a1...` base64 redirect URLs locally in-process, falling back to `DDGS(timeout=3)` only if needed.
-
-3. **Interactive Browser DOM Snapshots (`browser_agent.py` — 423 ms → 3.9 ms warm inspect, ~108× faster)**
-   - Removed the hardcoded 400 ms post-load sleep (`settle_s=0.05` on actions, `0.0` on `inspect_page`), added fast Chrome launch flags (`--no-first-run`, `--no-default-browser-check`, `--disable-extensions`), and fast-skipped `getComputedStyle` on hidden DOM nodes (`offsetParent === null`).
-
-4. **LLM Prefill, Tool Scoping & Streaming (`registry.py`, `graph.py`, `prompts.py`, `fast_path.py`)**
-   - **Zero-tool casual routing & intent-scoped tools**: `select_tools_for_messages()` binds `0` tools on pure conversational turns (cutting casual time-to-first-sentence from **20,303 ms → 6,088 ms**, ~3.3× faster) and binds only matching domain tools on action turns (e.g. **4 tools / 588 prompt tokens** instead of 11–25 tools / 1,100–1,923 tokens, cutting browser turn latency from **31,317 ms → 16,407 ms**).
-   - **Zero-LLM Fast Path**: `try_fast_path()` executes unambiguous single-step safe/moderate commands (time, date, volume, media keys, known app/site shortcuts, Google/YouTube search) in milliseconds without invoking the LLM.
-   - **KV-Cache & Bound-Tool Caching**: Keeps a static top system prompt prefix (date-only instead of per-minute timestamps), caches `llm.bind_tools(...)` per tool-set key, pre-warms `qwen3.5:4b-q4_K_M` concurrently at startup (`num_thread=8`, `num_ctx=3072`, `num_predict=160`, `reasoning=False`), and streams completed sentences into Piper TTS while Ollama is still generating.
-
-5. **TTS, SQLite & Tools (`piper_tts.py`, `sqlite_store.py`, `files_system.py`, `apps_web.py`)**
-   - `PiperTTS` streams `AudioChunk` PCM frames directly to `sounddevice.OutputStream` and overlaps synthesis of sentence $N+1$ while sentence $N$ plays.
-   - `SQLiteMemoryStore` reuses a persistent WAL-mode `aiosqlite` connection with an in-memory fact cache.
-   - `psutil.cpu_percent(interval=None)` is primed at import (removing a 200 ms sleep), and Windows Start Menu `.lnk` shortcuts are indexed once and cached in memory.
-

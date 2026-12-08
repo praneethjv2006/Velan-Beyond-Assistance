@@ -16,6 +16,7 @@ from velan.agent.execution import (
     OperationStoppedError,
     checkpoint_if_active,
     classify_execution_control,
+    split_execution_control_prefix,
     sync_checkpoint_if_active,
     use_controller,
 )
@@ -585,5 +586,197 @@ def test_voice_loop_injects_live_speech_without_wake_word(tmp_path: Path) -> Non
         )
         await drv
         assert agent.injected_seen == ["also include weather"]
+
+    asyncio.run(_run())
+
+
+def test_split_execution_control_prefix_variants() -> None:
+    assert split_execution_control_prefix("wait") == ("pause", False, "")
+    assert split_execution_control_prefix("wait, wrong movie, correct movie is Interstellar") == (
+        "pause",
+        False,
+        "wrong movie, correct movie is Interstellar",
+    )
+    assert split_execution_control_prefix("wait wrong movie it is Kalki") == (
+        "pause",
+        False,
+        "wrong movie it is Kalki",
+    )
+    assert split_execution_control_prefix("Hey Velan, pause, check RRR instead") == (
+        "pause",
+        True,
+        "check RRR instead",
+    )
+    assert split_execution_control_prefix("wait for the page to load") == (None, False, "")
+    assert split_execution_control_prefix("pause music") == (None, False, "")
+    assert split_execution_control_prefix("pause the video") == (None, False, "")
+
+
+def test_voice_loop_wait_stops_tts_and_resteers_llm_with_new_input(tmp_path: Path) -> None:
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        wake_word="velan",
+        wake_word_enabled=True,
+        follow_up_window_s=20.0,
+    )
+
+    class _FakeListener:
+        def __init__(self, script: asyncio.Queue[Optional[bytes]]) -> None:
+            self.script = script
+            self.pause_calls: list[bool] = []
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        def set_paused(self, paused: bool) -> None:
+            self.pause_calls.append(paused)
+
+        async def listen_utterance(self, timeout: float | None = None) -> bytes | None:
+            try:
+                return await asyncio.wait_for(self.script.get(), timeout=timeout or 0.1)
+            except asyncio.TimeoutError:
+                return None
+
+    class _FakeSTT:
+        async def transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
+            return wav_bytes.decode("utf-8")
+
+    class _FakeTTS:
+        def __init__(self) -> None:
+            self.is_speaking = False
+            self.paused_called = asyncio.Event()
+            self.interrupted_called = 0
+            self.speaking_started = asyncio.Event()
+            self.spoken_sentences: list[str] = []
+            self._resume = asyncio.Event()
+            self._resume.set()
+            self._stop = False
+
+        def pause_queue(self) -> None:
+            self._resume.clear()
+            self.paused_called.set()
+
+        def resume_queue(self) -> None:
+            self._resume.set()
+
+        def interrupt_current_output(self) -> None:
+            self.interrupted_called += 1
+            self.is_speaking = False
+
+        def stop_speaking(self) -> None:
+            self._stop = True
+            self._resume.set()
+            self.is_speaking = False
+
+        def is_likely_echo(self, transcript: str) -> bool:
+            return False
+
+        async def speak(self, text: str, on_start=None, on_end=None) -> None:
+            self.spoken_sentences.append(text)
+
+        async def speak_sentence_queue(self, sentence_queue, on_start=None, on_end=None) -> None:
+            # Verify barge-in mode did not mute the mic listener during answer playback
+            assert on_start is None and on_end is None
+            self._stop = False
+            self._resume.set()
+            try:
+                while not self._stop:
+                    await self._resume.wait()
+                    if self._stop:
+                        break
+                    item = await sentence_queue.get()
+                    if item is None:
+                        break
+                    self.is_speaking = True
+                    self.speaking_started.set()
+                    self.spoken_sentences.append(item)
+                    await asyncio.sleep(0.15)
+                    await self._resume.wait()
+                    self.is_speaking = False
+            finally:
+                self.is_speaking = False
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def stream_user_input(
+            self,
+            text: str,
+            sentence_queue: asyncio.Queue[Optional[str]],
+            thread_id: Optional[str] = None,
+        ) -> tuple[str, Optional[dict], bool]:
+            self.calls.append((text, thread_id or ""))
+            if "pushpa" in text.lower():
+                await sentence_queue.put("Pushpa is a 2021 action drama.")
+                await sentence_queue.put("It continues for several sentences.")
+                await sentence_queue.put(None)
+                return "Pushpa is a 2021 action drama.", None, True
+            if "interstellar" in text.lower():
+                await sentence_queue.put("Interstellar is a 2014 sci-fi movie.")
+                await sentence_queue.put(None)
+                return "Interstellar is a 2014 sci-fi movie.", None, True
+            await sentence_queue.put("Kalki 2898 AD is a 2024 sci-fi film.")
+            await sentence_queue.put(None)
+            return "Kalki 2898 AD is a 2024 sci-fi film.", None, True
+
+        async def cleanup_stopped_turn(self, thread_id: Optional[str] = None) -> None:
+            pass
+
+    async def _run() -> None:
+        utterances: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
+        listener = _FakeListener(utterances)
+        tts = _FakeTTS()
+        agent = _FakeAgent()
+
+        async def _driver() -> None:
+            # Scenario A: two-step "wait" -> pauses TTS -> then user gives correction while paused
+            await utterances.put(b"Velan, tell me about Pushpa")
+            await tts.speaking_started.wait()
+            await utterances.put(b"wait")
+            await tts.paused_called.wait()
+            await asyncio.sleep(0.05)
+            # Wrong second sentence must NOT have been spoken while paused
+            assert "It continues for several sentences." not in tts.spoken_sentences
+            await utterances.put(b"wrong movie, correct movie is Interstellar")
+            await asyncio.sleep(0.25)
+
+            # Scenario B: single-utterance "wait, wrong movie..." during TTS playback
+            tts.speaking_started.clear()
+            await utterances.put(b"tell me about Pushpa")
+            await tts.speaking_started.wait()
+            await utterances.put(b"wait, wrong movie, check Kalki")
+            await asyncio.sleep(0.25)
+
+            await utterances.put(b"goodbye")
+
+        drv = asyncio.create_task(_driver())
+        await asyncio.wait_for(
+            run_voice_loop(
+                settings=settings,
+                agent=agent,  # type: ignore[arg-type]
+                stt=_FakeSTT(),  # type: ignore[arg-type]
+                tts=tts,  # type: ignore[arg-type]
+                listener=listener,  # type: ignore[arg-type]
+                thread_id="t-barge",
+                verifier=None,
+            ),
+            timeout=5.0,
+        )
+        await drv
+
+        assert agent.calls == [
+            ("tell me about Pushpa", "t-barge"),
+            ("wrong movie, correct movie is Interstellar", "t-barge"),
+            ("tell me about Pushpa", "t-barge"),
+            ("wrong movie, check Kalki", "t-barge"),
+        ]
+        assert "Interstellar is a 2014 sci-fi movie." in tts.spoken_sentences
+        assert "Kalki 2898 AD is a 2024 sci-fi film." in tts.spoken_sentences
+        assert tts.interrupted_called >= 2
 
     asyncio.run(_run())

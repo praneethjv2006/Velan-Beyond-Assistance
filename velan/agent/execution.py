@@ -170,6 +170,77 @@ def classify_execution_control(
     return None, had_wake_word
 
 
+_PAUSE_PREFIX_CANDIDATES: tuple[str, ...] = tuple(
+    sorted(_PAUSE_PHRASES, key=len, reverse=True)
+)
+_INLINE_PAUSE_BLOCKED_FIRST_WORDS = frozenset(
+    {"for", "on", "until", "till", "to", "music", "video", "song", "audio", "playback"}
+)
+
+
+def split_execution_control_prefix(
+    transcript: str,
+    wake_word: str = "velan",
+) -> tuple[Optional[ControlAction], bool, str]:
+    """Parse exact control commands OR inline '<pause cue>, <new content>' utterances.
+
+    Returns (action_or_None, had_wake_word, remaining_content).
+    For example:
+      - 'wait' -> ('pause', False, '')
+      - 'wait, wrong movie, correct movie is Kalki' -> ('pause', False, 'wrong movie, correct movie is Kalki')
+      - 'wait for the page to load' -> (None, False, '')
+    """
+    action, had_ww = classify_execution_control(transcript, wake_word=wake_word)
+    if action is not None:
+        return action, had_ww, ""
+
+    raw = transcript.strip()
+    if not raw:
+        return None, False, ""
+
+    ww_alt = _wake_word_alternation(wake_word)
+    work = raw
+    had_prefix_ww = False
+
+    lead_ww = re.match(
+        rf"^(?:(?:hey|ok|okay|hi|yo|please)\s+)*\b{ww_alt}\b[\s,:;.\-!?]+(.+)$",
+        work,
+        flags=re.IGNORECASE,
+    )
+    if lead_ww:
+        had_prefix_ww = True
+        work = lead_ww.group(1).strip()
+
+    lead_greet = re.match(r"^(?:(?:hey|ok|okay|hi|yo|please)[\s,]+)+(.+)$", work, flags=re.IGNORECASE)
+    if lead_greet:
+        work = lead_greet.group(1).strip()
+
+    for phrase in _PAUSE_PREFIX_CANDIDATES:
+        match = re.match(
+            rf"^{re.escape(phrase)}(?:\s+\b{ww_alt}\b)?(?P<sep>[\s,:;.\-!?]+)(?P<rest>.+)$",
+            work,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            continue
+        sep = match.group("sep")
+        rest = match.group("rest").strip()
+        if not rest:
+            continue
+        had_inline_ww = had_prefix_ww or bool(re.search(rf"\b{ww_alt}\b", match.group(0), flags=re.IGNORECASE))
+        has_punct_sep = any(ch in sep for ch in (",", ":", ";", ".", "!", "?", "-"))
+        rest_lower = rest.lower()
+        first_word = re.split(r"[\s,!?.:;]+", rest_lower, maxsplit=1)[0]
+        if not has_punct_sep:
+            if first_word in _INLINE_PAUSE_BLOCKED_FIRST_WORDS:
+                continue
+            if re.match(r"^the\s+(?:music|video|song|audio|track|playback)\b", rest_lower):
+                continue
+        return "pause", had_inline_ww, rest
+
+    return None, had_ww, ""
+
+
 class ExecutionController:
     """Coordinates pause, resume, and stop signals across async graph loops and worker threads."""
 

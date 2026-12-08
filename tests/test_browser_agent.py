@@ -168,4 +168,145 @@ def test_browser_safety_and_tool_scoping(tmp_path: Path) -> None:
         all_tools,
     )
     names = {t.name for t in scoped}
-    assert {"web_find_official_site", "browser_open_url", "browser_inspect_page", "browser_interact"} <= names
+    assert {
+        "google_ai_search",
+        "google_ai_followup",
+        "web_find_official_site",
+        "browser_open_url",
+        "browser_inspect_page",
+        "browser_interact",
+    } <= names
+
+    # Online factual/current queries bind google_ai_search + backup browser tools
+    online_scoped = select_tools_for_messages(
+        [HumanMessage(content="What is the latest weather in Hyderabad today?")],
+        all_tools,
+    )
+    online_names = {t.name for t in online_scoped}
+    assert {"google_ai_search", "google_ai_followup", "web_find_official_site"} <= online_names
+
+    # Pure offline conceptual queries still bind 0 tools
+    assert select_tools_for_messages([HumanMessage(content="Explain what RAM is")], all_tools) == []
+
+    # Safety tier for AI Mode tools is SAFE
+    assert evaluate_tool_call("google_ai_search", {"query": "weather"}, settings).level == PermissionLevel.SAFE
+    assert (
+        evaluate_tool_call("google_ai_followup", {"followup_query": "tomorrow?"}, settings).level
+        == PermissionLevel.SAFE
+    )
+
+
+def test_google_ai_mode_followup_and_web_fallback(tmp_path: Path, monkeypatch) -> None:
+    from velan.tools import browser_agent
+    from velan.tools.web_verifier import fallback_web_search_and_extract
+
+    MOCK_AI_MODE_HTML = """<!doctype html>
+<html>
+<head><title>Google AI Mode Mock</title></head>
+<body>
+  <main>
+    <div id="ai-thread">
+      <p>Google AI Mode summary: Hyderabad today is 31 degrees Celsius and sunny with light winds.</p>
+      <a href="https://weather.example.com/hyderabad">Weather Example</a>
+    </div>
+    <textarea id="ai-followup" placeholder="Ask anything or follow up"></textarea>
+  </main>
+  <script>
+    const box = document.getElementById('ai-followup');
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const p = document.createElement('p');
+        p.innerText = 'Follow-up answer: Tomorrow in Hyderabad will be 29 degrees Celsius with evening clouds.';
+        document.getElementById('ai-thread').appendChild(p);
+        box.value = '';
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+    class AiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = MOCK_AI_MODE_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AiHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        browser_headless=True,
+    )
+    tools, manager = build_browser_tools(settings)
+    tmap = {t.name: t for t in tools}
+
+    async def _run() -> None:
+        try:
+            # 1) Test AI Mode response extraction + follow-up in Playwright using our local mock AI Mode page
+            page = await manager._ensure_page()
+            await page.goto(f"http://127.0.0.1:{port}/?udm=50&q=weather+hyderabad")
+            data1, err1 = await manager._wait_for_ai_mode_response(page, previous_text="", timeout_s=4.0)
+            assert err1 is None and data1 is not None
+            manager._ai_mode_active = True
+            manager._last_ai_mode_text = str(data1.get("text", ""))
+            res1 = manager._format_ai_mode_result("weather hyderabad", data1, is_followup=False)
+            assert "31 degrees Celsius" in res1
+            assert "weather.example.com" in res1
+            assert "google_ai_followup" in res1
+
+            # Ask follow-up via google_ai_followup tool
+            res2 = await tmap["google_ai_followup"].ainvoke({"followup_query": "what about tomorrow"})
+            assert "29 degrees Celsius" in res2
+            assert "Follow-up answer" in res2
+
+            # 2) Test automatic fallback when Google AI Mode is blocked/unavailable
+            async def _fake_fallback(q: str) -> str:
+                return f"Fallback extracted website info for '{q}': Pushpa 2 showtimes 7 PM."
+
+            monkeypatch.setattr(browser_agent, "fallback_web_search_and_extract", _fake_fallback)
+
+            async def _fake_goto_blocked(*args, **kwargs):
+                await page.set_content("<html><body>Verify you are human - unusual traffic</body></html>")
+
+            monkeypatch.setattr(page, "goto", _fake_goto_blocked)
+            res_fb = await tmap["google_ai_search"].ainvoke({"query": "pushpa 2 showtimes"})
+            assert "Using backup website search & extraction" in res_fb
+            assert "Pushpa 2 showtimes 7 PM" in res_fb
+
+            # 3) Test fallback_web_search_and_extract directly with fake search + fetch
+            async def _fake_fetch(url: str) -> str:
+                return f"Extracted article body from {url}: Python 3.13 adds free-threaded mode."
+
+            direct_fb = await fallback_web_search_and_extract(
+                "Python 3.13 features",
+                search_fn=lambda q, n: [
+                    {
+                        "title": "Python 3.13 Release",
+                        "href": "https://docs.python.org/3.13/whatsnew/3.13.html",
+                        "body": "Overview of Python 3.13 changes.",
+                    }
+                ],
+                fetch_fn=_fake_fetch,
+            )
+            assert "Python 3.13 adds free-threaded mode" in direct_fb
+            assert "docs.python.org" in direct_fb
+        finally:
+            await manager.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        server.shutdown()
+        server.server_close()

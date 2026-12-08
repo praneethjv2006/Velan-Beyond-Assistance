@@ -44,7 +44,10 @@ TOOL_PERMISSION_TIERS: dict[str, PermissionLevel] = {
     "search_google": PermissionLevel.SAFE,
     "search_youtube": PermissionLevel.SAFE,
     "web_find_official_site": PermissionLevel.SAFE,
+    "google_ai_search": PermissionLevel.SAFE,
+    "google_ai_followup": PermissionLevel.SAFE,
     "browser_inspect_page": PermissionLevel.SAFE,
+    "read_screen": PermissionLevel.SAFE,
     # Moderate state changes (generally reversible)
     "open_application": PermissionLevel.MODERATE,
     "browser_open_url": PermissionLevel.MODERATE,
@@ -54,6 +57,7 @@ TOOL_PERMISSION_TIERS: dict[str, PermissionLevel] = {
     "window_control": PermissionLevel.MODERATE,
     "keyboard_action": PermissionLevel.MODERATE,
     "write_in_app": PermissionLevel.MODERATE,
+    "screen_click": PermissionLevel.MODERATE,
     "send_whatsapp_message": PermissionLevel.MODERATE,
     "mouse_action": PermissionLevel.MODERATE,
     "create_folder": PermissionLevel.MODERATE,
@@ -182,14 +186,16 @@ def evaluate_tool_call(
                 reason=str(exc),
             )
 
-    if tool_name == "browser_interact" and str(args.get("action", "")).lower() == "click":
-        label_lower = browser_element_label.lower()
-        if any(kw in label_lower for kw in HIGH_RISK_WEB_KEYWORDS):
+    if tool_name in {"browser_interact", "screen_click"}:
+        act = str(args.get("action", "click")).lower()
+        label_lower = (browser_element_label or str(args.get("label", ""))).lower()
+        if act in {"click", "double_click"} and any(kw in label_lower for kw in HIGH_RISK_WEB_KEYWORDS):
+            display_label = browser_element_label or str(args.get("label", "this button"))
             return SafetyDecision(
                 level=PermissionLevel.DESTRUCTIVE,
                 requires_confirmation=settings.require_confirmation_for_destructive,
                 reason="Clicking a payment, checkout, or final booking button requires user confirmation.",
-                confirmation_prompt=f"I am about to click {browser_element_label}. Should I proceed?",
+                confirmation_prompt=f"I am about to click {display_label}. Should I proceed?",
             )
 
     if tool_name == "close_application":

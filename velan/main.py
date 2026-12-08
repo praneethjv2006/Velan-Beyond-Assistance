@@ -19,6 +19,8 @@ from velan.agent.execution import (
     ExecutionController,
     OperationStoppedError,
     classify_execution_control,
+    get_current_controller,
+    split_execution_control_prefix,
     use_controller,
 )
 from velan.agent.graph import VelanAgent
@@ -97,47 +99,106 @@ async def _handle_streaming_turn(
     listener: Optional[VoiceListener],
     user_text: str,
     thread_id: str,
+    allow_barge_in: bool = False,
 ) -> tuple[str, Optional[dict]]:
     """Run agent.stream_user_input overlapped concurrently with Piper sentence playback."""
-    sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+    ctrl = get_current_controller()
+    current_input = user_text
 
-    if tts is None:
-        reply, pending, _ = await agent.stream_user_input(
-            user_text,
-            sentence_queue=sentence_queue,
-            thread_id=thread_id,
+    while True:
+        sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+        if tts is None:
+            reply, pending, _ = await agent.stream_user_input(
+                current_input,
+                sentence_queue=sentence_queue,
+                thread_id=thread_id,
+            )
+            if pending is None:
+                console.print(f"[bold cyan]Velan:[/bold cyan] {reply}")
+            return reply, pending
+
+        tts_task = asyncio.create_task(
+            tts.speak_sentence_queue(
+                sentence_queue,
+                on_start=None if allow_barge_in else ((lambda: listener.set_paused(True)) if listener else None),
+                on_end=None if allow_barge_in else ((lambda: listener.set_paused(False)) if listener else None),
+            )
         )
+        try:
+            reply, pending, _ = await agent.stream_user_input(
+                current_input,
+                sentence_queue=sentence_queue,
+                thread_id=thread_id,
+            )
+        except BaseException:
+            sentence_queue.put_nowait(None)
+            tts.stop_speaking()
+            tts_task.cancel()
+            try:
+                await tts_task
+            except BaseException:
+                pass
+            raise
+
+        resteer_text: Optional[str] = None
+        if pending is None and ctrl is not None:
+            while not tts_task.done():
+                if ctrl.has_injected_messages():
+                    resteer_text = "\n".join(ctrl.drain_injected_messages()).strip()
+                    break
+                steer_waiter = asyncio.create_task(ctrl.wait_for_steer())
+                try:
+                    _, pending_tasks = await asyncio.wait(
+                        {tts_task, steer_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except BaseException:
+                    if not steer_waiter.done():
+                        steer_waiter.cancel()
+                        try:
+                            await steer_waiter
+                        except BaseException:
+                            pass
+                    tts.stop_speaking()
+                    tts_task.cancel()
+                    try:
+                        await tts_task
+                    except BaseException:
+                        pass
+                    raise
+                if steer_waiter in pending_tasks:
+                    steer_waiter.cancel()
+                    try:
+                        await steer_waiter
+                    except BaseException:
+                        pass
+                if ctrl.has_injected_messages():
+                    resteer_text = "\n".join(ctrl.drain_injected_messages()).strip()
+                    break
+            if not resteer_text and ctrl.has_injected_messages():
+                resteer_text = "\n".join(ctrl.drain_injected_messages()).strip()
+
+        if resteer_text:
+            tts.stop_speaking()
+            if not tts_task.done():
+                tts_task.cancel()
+                try:
+                    await tts_task
+                except BaseException:
+                    pass
+            else:
+                try:
+                    await tts_task
+                except BaseException:
+                    pass
+            current_input = resteer_text
+            continue
+
+        await tts_task
         if pending is None:
             console.print(f"[bold cyan]Velan:[/bold cyan] {reply}")
         return reply, pending
-
-    tts_task = asyncio.create_task(
-        tts.speak_sentence_queue(
-            sentence_queue,
-            on_start=(lambda: listener.set_paused(True)) if listener else None,
-            on_end=(lambda: listener.set_paused(False)) if listener else None,
-        )
-    )
-    try:
-        reply, pending, _ = await agent.stream_user_input(
-            user_text,
-            sentence_queue=sentence_queue,
-            thread_id=thread_id,
-        )
-    except BaseException:
-        sentence_queue.put_nowait(None)
-        tts.stop_speaking()
-        tts_task.cancel()
-        try:
-            await tts_task
-        except BaseException:
-            pass
-        raise
-
-    await tts_task
-    if pending is None:
-        console.print(f"[bold cyan]Velan:[/bold cyan] {reply}")
-    return reply, pending
 
 
 async def run_text_loop(
@@ -212,16 +273,24 @@ async def run_text_loop(
                 continue
 
             if controller.is_active:
-                ctrl, _ = classify_execution_control(line, wake_word)
-                if ctrl == "pause":
+                ctrl, _, inline_remainder = split_execution_control_prefix(line, wake_word)
+                if ctrl == "pause" and not inline_remainder:
                     if controller.pause():
-                        console.print("[yellow][paused][/yellow] Type 'continue' to resume or 'stop' to cancel.")
-                        await _speak(tts, None, "Paused.")
+                        console.print(
+                            "[yellow][paused][/yellow] Type new input, 'continue' to resume, or 'stop' to cancel."
+                        )
+                    continue
+                if ctrl == "pause" and inline_remainder:
+                    if tts is not None:
+                        tts.interrupt_current_output()
+                    if controller.inject_message(inline_remainder):
+                        console.print(f"[bold green]You (live):[/bold green] {inline_remainder}")
+                    if controller.is_paused:
+                        controller.resume()
                     continue
                 if ctrl == "resume":
                     if controller.resume():
                         console.print("[green][continuing][/green]")
-                        await _speak(tts, None, "Continuing.")
                     continue
                 if ctrl == "stop":
                     console.print("[red][stopping][/red]")
@@ -232,14 +301,21 @@ async def run_text_loop(
                             break
                     controller.stop()
                     continue
+                if tts is not None:
+                    tts.interrupt_current_output()
                 if controller.inject_message(line):
                     console.print(f"[bold green]You (live):[/bold green] {line}")
+                    if controller.is_paused:
+                        controller.resume()
                 else:
                     await command_queue.put(line)
                     console.print(f"[dim][queued]: {line}[/dim]")
                 continue
 
-            ctrl, had_ww = classify_execution_control(line, wake_word)
+            ctrl, had_ww, inline_remainder = split_execution_control_prefix(line, wake_word)
+            if ctrl == "pause" and inline_remainder:
+                await command_queue.put(inline_remainder)
+                continue
             if ctrl is not None and had_ww:
                 await _speak(tts, None, "Nothing is running right now.")
                 console.print("\nYou> ", end="")
@@ -379,7 +455,8 @@ async def run_voice_loop(
                 continue
 
             if verifier is not None and verifier.is_enrolled:
-                is_owner, sim = await verifier.verify_wav_bytes_async(wav_bytes)
+                barge_in = bool(tts is not None and tts.is_speaking)
+                is_owner, sim = await verifier.verify_wav_bytes_async(wav_bytes, barge_in=barge_in)
                 if not is_owner:
                     if sim > 0.0:
                         console.print(f"[dim]Ignored non-owner voice (sim={sim:.2f})[/dim]")
@@ -397,10 +474,13 @@ async def run_voice_loop(
                 continue
 
             in_follow_up = time.monotonic() < follow_up_until
-            ctrl, had_ww = classify_execution_control(transcript, settings.wake_word)
+            ctrl, had_ww, inline_remainder = split_execution_control_prefix(transcript, settings.wake_word)
 
             # Check explicit exit commands first
             triggered_ww, ww_remainder = extract_wake_command(transcript, settings.wake_word)
+            if tts is not None and tts.is_likely_echo(transcript) and ctrl is None and not triggered_ww:
+                console.print(f"[dim]Ignored TTS echo: {transcript}[/dim]")
+                continue
             exit_candidate = ww_remainder if triggered_ww else transcript
             if _is_exit_command(transcript) or (triggered_ww and _is_exit_command(exit_candidate)):
                 if controller.is_active or not settings.wake_word_enabled or in_follow_up or triggered_ww:
@@ -437,11 +517,27 @@ async def run_voice_loop(
                 await confirm_queue.put(transcript)
                 continue
 
-            # 2) Operation currently running or paused -> listen for pause/continue/stop
+            # 2) Operation currently running or paused -> listen for pause/continue/stop or live correction
             if controller.is_active:
-                if ctrl == "pause":
+                if ctrl == "pause" and not inline_remainder:
                     if controller.pause():
-                        console.print(f"\n[bold yellow][paused][/bold yellow] ({transcript}) — say 'continue' or 'stop'")
+                        console.print(
+                            f"\n[bold yellow][paused][/bold yellow] ({transcript}) — say new input, 'continue', or 'stop'"
+                        )
+                    continue
+                if ctrl == "pause" and inline_remainder:
+                    if tts is not None:
+                        tts.interrupt_current_output()
+                    if controller.inject_message(inline_remainder):
+                        console.print(f"\n[bold green]You (live):[/bold green] {inline_remainder}")
+                        if controller.is_paused:
+                            controller.resume()
+                    else:
+                        try:
+                            command_queue.put_nowait(inline_remainder)
+                            console.print(f"\n[dim][queued]: {inline_remainder}[/dim]")
+                        except asyncio.QueueFull:
+                            console.print("[yellow]Command queue full; ignoring.[/yellow]")
                     continue
                 if ctrl == "resume":
                     if controller.is_paused:
@@ -458,11 +554,15 @@ async def run_voice_loop(
                     controller.stop()
                     continue
 
-                # Non-control speech while agent is running -> inject straight into active LLM context
+                # Non-control speech while agent is running or paused -> stop stale speech & send to LLM
                 cmd_text = ww_remainder if (triggered_ww and ww_remainder) else transcript
                 if cmd_text:
+                    if tts is not None:
+                        tts.interrupt_current_output()
                     if controller.inject_message(cmd_text):
                         console.print(f"\n[bold green]You (live):[/bold green] {cmd_text}")
+                        if controller.is_paused:
+                            controller.resume()
                     else:
                         try:
                             command_queue.put_nowait(cmd_text)
@@ -472,6 +572,11 @@ async def run_voice_loop(
                 continue
 
             # 3) Idle state
+            if ctrl == "pause" and inline_remainder and (
+                not settings.wake_word_enabled or in_follow_up or had_ww or triggered_ww
+            ):
+                await command_queue.put(inline_remainder)
+                continue
             if ctrl is not None and had_ww:
                 console.print(f"\n[bold green]You:[/bold green] {transcript}")
                 await _speak_locked("Nothing is running right now.")
@@ -514,7 +619,9 @@ async def run_voice_loop(
 
             async def _run_voice_turn() -> tuple[str, Optional[dict]]:
                 with use_controller(controller):
-                    return await _handle_streaming_turn(agent, tts, listener, command_text, thread_id)
+                    return await _handle_streaming_turn(
+                        agent, tts, listener, command_text, thread_id, allow_barge_in=True
+                    )
 
             op_task = asyncio.create_task(_run_voice_turn())
             controller.begin(op_task)

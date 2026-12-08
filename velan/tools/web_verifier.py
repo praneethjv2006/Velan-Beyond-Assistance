@@ -297,3 +297,62 @@ def format_candidates_report(site_name: str, candidates: list[SearchCandidate]) 
         "Verify this matches the user's intended service before calling browser_open_url."
     )
     return "\n".join(lines)
+
+
+async def fetch_webpage_text(url: str, max_chars: int = 1600) -> str:
+    """Fetch and extract readable main text from an HTTP/HTTPS webpage."""
+    if not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        client = _get_http_client()
+        resp = await client.get(url)
+        if resp.status_code != 200 or "text/html" not in (resp.headers.get("content-type") or "").lower():
+            return ""
+        soup = BeautifulSoup(resp.text, "lxml")
+        for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header", "aside"]):
+            tag.decompose()
+        root = soup.find("main") or soup.find("article") or soup.body or soup
+        chunks = [
+            el.get_text(" ", strip=True)
+            for el in root.find_all(["h1", "h2", "h3", "p", "li"], limit=60)
+        ]
+        joined = " ".join(c for c in chunks if len(c) >= 15)
+        if not joined:
+            joined = " ".join(root.get_text(" ", strip=True).split())
+        return joined[:max_chars].strip()
+    except Exception:
+        return ""
+
+
+async def fallback_web_search_and_extract(
+    query: str,
+    max_results: int = 5,
+    max_pages: int = 2,
+    search_fn: Optional[Callable[[str, int], list[dict[str, Any]]]] = None,
+    fetch_fn: Optional[Callable[[str], Any]] = None,
+) -> str:
+    """Backup search + webpage text extraction when Google AI Mode is unavailable or insufficient."""
+    candidates = await find_official_site_candidates(
+        site_name=query,
+        task_context="",
+        max_results=max_results,
+        search_fn=search_fn,
+    )
+    if not candidates:
+        return f"Web search returned no results for '{query}'."
+
+    top_urls = [c.url for c in candidates[:max_pages]]
+    if fetch_fn is not None:
+        extracted_texts = [str(await fetch_fn(u)) for u in top_urls]
+    else:
+        extracted_texts = list(await asyncio.gather(*(fetch_webpage_text(u) for u in top_urls)))
+
+    lines = [f"Web search & extracted info for '{query}':"]
+    for idx, cand in enumerate(candidates[:3], start=1):
+        lines.append(f"{idx}. {cand.title} ({cand.url})")
+        if cand.snippet:
+            lines.append(f"   Snippet: {cand.snippet}")
+    for url, body in zip(top_urls, extracted_texts):
+        if body:
+            lines.append(f"\nExtracted from {url}:\n{body[:600]}")
+    return "\n".join(lines)

@@ -15,8 +15,16 @@ from langchain_core.tools import BaseTool
 
 from velan.config import VelanSettings
 from velan.tools.apps_web import APP_ALIASES, WEBSITE_SHORTCUTS
+from velan.tools.safety import HIGH_RISK_WEB_KEYWORDS
 
 _MULTI_CLAUSE_MARKERS = re.compile(r"\b(?:and|then|also|afterwards|because|if)\b", re.IGNORECASE)
+_FILE_EXT_RE = re.compile(
+    r"\b[\w\-]+\.(?:py|js|ts|tsx|jsx|md|txt|json|yaml|yml|html|css|ps1|sh|java|cpp|c|h|rs|go|sql|xml|csv|env|toml|ini|log)\b",
+    re.IGNORECASE,
+)
+_SCREEN_OPEN_SKIP_WORDS = frozenset(
+    {"folder", "directory", "downloads", "documents", "desktop", "website", "site", "url", "browser", "app"}
+)
 
 
 async def try_fast_path(
@@ -77,7 +85,25 @@ async def try_fast_path(
     if lower in {"previous", "previous song", "previous track", "go back"}:
         return str(await tool_map["media_control"].ainvoke({"action": "previous_track"}))
 
-    # 4. Open known app alias or website shortcut
+    # 4. Open known app alias, website shortcut, or visible file/screen item (<0.3s, 0 LLM calls)
+    m_click = re.fullmatch(
+        r"(?:(double)\s+click|click)(?:\s+on)?\s+(?:the\s+)?(.+)",
+        lower,
+    )
+    if m_click and "screen_click" in tool_map and settings.auto_approve_moderate:
+        is_double = bool(m_click.group(1))
+        click_target = m_click.group(2).strip()
+        if (
+            click_target
+            and not any(w in click_target.split() for w in ("mouse", "here", "there"))
+            and not any(kw in click_target for kw in HIGH_RISK_WEB_KEYWORDS)
+        ):
+            return str(
+                await tool_map["screen_click"].ainvoke(
+                    {"label": click_target, "action": "double_click" if is_double else "click"}
+                )
+            )
+
     m_open = re.fullmatch(r"(?:open|launch|start)\s+(.+)", lower)
     if m_open and settings.auto_approve_moderate:
         target = m_open.group(1).strip()
@@ -85,12 +111,29 @@ async def try_fast_path(
             return str(await tool_map["open_website"].ainvoke({"url_or_name": target}))
         if target in APP_ALIASES:
             return str(await tool_map["open_application"].ainvoke({"app_name": target}))
+        words = set(target.split())
+        if "screen_click" in tool_map and not (words & _SCREEN_OPEN_SKIP_WORDS):
+            from velan.tools.screen_reader import _SCREEN_REGISTRY
 
-    # 5. Google search / YouTube playback
-    m_google = re.fullmatch(r"(?:search google for|google search|google)\s+(.+)", cleaned, flags=re.IGNORECASE)
-    if m_google:
-        return str(await tool_map["search_google"].ainvoke({"query": m_google.group(1).strip()}))
+            if (
+                _FILE_EXT_RE.search(target)
+                or target.endswith((" file", " tab", " link", " video", " folder"))
+                or re.fullmatch(
+                    r"(?:the\s+)?(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(?:video|file|tab|link)",
+                    target,
+                )
+                or (_SCREEN_REGISTRY.is_fresh() and _SCREEN_REGISTRY.find_by_label(target) is not None)
+            ):
+                return str(await tool_map["screen_click"].ainvoke({"label": target, "action": "click"}))
 
+    m_play_ord = re.fullmatch(
+        r"play\s+(?:the\s+)?((?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+video)",
+        lower,
+    )
+    if m_play_ord and "screen_click" in tool_map and settings.auto_approve_moderate:
+        return str(await tool_map["screen_click"].ainvoke({"label": m_play_ord.group(1), "action": "click"}))
+
+    # 5. YouTube playback (Google/online search goes through Agent -> Google AI Mode + web fallback)
     m_yt_play = re.fullmatch(
         r"play\s+(.+?)\s+on\s+youtube", cleaned, flags=re.IGNORECASE
     )

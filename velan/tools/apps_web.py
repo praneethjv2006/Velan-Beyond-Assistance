@@ -186,6 +186,11 @@ def wait_and_focus_window_sync(
 
 def _launch_app_sync(app_name: str, wait_focus: bool = True) -> str:
     sync_checkpoint_if_active()
+    if wait_focus:
+        existing = wait_and_focus_window_sync(app_name, timeout_s=0.2)
+        if existing:
+            return f"Focused already-open '{existing}'."
+
     key = app_name.strip().lower()
     candidates: Iterable[str] = APP_ALIASES.get(key, [app_name.strip()])
 

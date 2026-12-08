@@ -201,6 +201,12 @@ def _focus_editor_control_uia(window_title: str) -> None:
             if not win.Exists(0.8, 0.1):
                 return
             win.SetFocus()
+            is_vscode = "visual studio code" in window_title.lower() or " - code" in window_title.lower()
+            if is_vscode:
+                # Focus main editor group via Ctrl+1 rather than clicking Explorer/Search boxes
+                pyautogui.hotkey("ctrl", "1")
+                time.sleep(0.05)
+                return
             doc = win.DocumentControl(searchDepth=8)
             if doc.Exists(0.4, 0.1):
                 doc.Click(simulateMove=False)
@@ -220,17 +226,25 @@ def _write_in_app_sync(
 ) -> str:
     """Reuse an open app window (or open it the first time / when new_document=True) and append at the end."""
     sync_checkpoint_if_active()
-    focused = wait_and_focus_window_sync(app_name, timeout_s=0.35)
+    target_app = app_name.strip()
+    if target_app.lower() in {"this file", "current file", "opened file", "current", "editor", "active window"}:
+        active_win = gw.getActiveWindow()
+        focused = active_win.title.strip() if active_win and active_win.title else None
+        if not focused:
+            target_app = "Visual Studio Code"
+            focused = wait_and_focus_window_sync(target_app, timeout_s=0.35)
+    else:
+        focused = wait_and_focus_window_sync(target_app, timeout_s=0.35)
     was_already_open = focused is not None
 
     if not was_already_open:
         sync_checkpoint_if_active()
-        launch_msg = _launch_app_sync(app_name, wait_focus=False)
+        launch_msg = _launch_app_sync(target_app, wait_focus=False)
         if launch_msg.startswith("Could not find"):
             return launch_msg
-        focused = wait_and_focus_window_sync(app_name, timeout_s=5.0)
+        focused = wait_and_focus_window_sync(target_app, timeout_s=5.0)
         if not focused:
-            return f"Opened {app_name}, but its window did not become ready in time to type."
+            return f"Opened {target_app}, but its window did not become ready in time to type."
     elif new_document:
         sync_checkpoint_if_active()
         time.sleep(0.1)
@@ -238,16 +252,20 @@ def _write_in_app_sync(
         time.sleep(0.25)
 
     sync_checkpoint_if_active()
-    time.sleep(0.15)
+    time.sleep(0.12)
     _focus_editor_control_uia(focused)
 
     continuing_existing = was_already_open and not new_document
+    is_vscode = "visual studio code" in focused.lower() or focused.lower().endswith(" - code")
     if continuing_existing:
         # Always jump to the end of the opened file before appending
         pyautogui.hotkey("ctrl", "end")
         time.sleep(0.05)
-        has_text, ends_nl = _get_editor_trailing_info_uia(focused)
-        payload = compute_append_text(has_text, ends_nl, text, continuing_existing=True)
+        if is_vscode:
+            payload = text if text.startswith(("\n", "\r")) else ("\n" + text)
+        else:
+            has_text, ends_nl = _get_editor_trailing_info_uia(focused)
+            payload = compute_append_text(has_text, ends_nl, text, continuing_existing=True)
     else:
         payload = text
 

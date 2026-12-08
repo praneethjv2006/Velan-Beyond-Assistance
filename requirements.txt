@@ -24,6 +24,14 @@ psutil>=5.9.7
 pywin32>=306
 Send2Trash>=1.8.2
 uiautomation>=2.0.29
+mss>=10.0.0
+rapidocr-onnxruntime>=1.4.0
+winrt-runtime>=4.0.0
+winrt-Windows.Foundation>=4.0.0
+winrt-Windows.Foundation.Collections>=4.0.0
+winrt-Windows.Graphics.Imaging>=4.0.0
+winrt-Windows.Media.Ocr>=4.0.0
+winrt-Windows.Storage.Streams>=4.0.0
 
 # Configuration & CLI UX
 pydantic>=2.10.0

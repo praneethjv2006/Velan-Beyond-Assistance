@@ -18,8 +18,11 @@ from velan.tools.desktop_control import build_desktop_tools
 from velan.tools.files_system import build_files_system_tools
 from velan.tools.memory_tools import build_memory_tools
 from velan.tools.messaging import WhatsAppSessionManager, build_messaging_tools
+from velan.tools.screen_reader import build_screen_reader_tools
 
 BROWSER_TOOL_NAMES = {
+    "google_ai_search",
+    "google_ai_followup",
     "web_find_official_site",
     "browser_open_url",
     "browser_inspect_page",
@@ -34,12 +37,20 @@ _BROWSER_RE = re.compile(
     r"\b(website|site|web|browse|browser|navigate|filter|filters|location|city|date|book|booking|ticket|tickets|movie|movies|showtime|showtimes|seat|seats|flight|hotel|train|bus|shop|shopping|price|compare|buy|order|form|fill|select|choose|click|page|link|bookmyshow|bookmyshoe|amazon|flipkart|irctc|makemytrip|zomato|swiggy)\b|\.com\b|\.in\b|\.org\b|https?://",
     re.IGNORECASE,
 )
+_ONLINE_SEARCH_RE = re.compile(
+    r"\b(search|look up|lookup|find out|online|internet|google|ai mode|latest|current|today'?s|weather|forecast|news|score|scores|price|cost|release date|who is|who won|when is|when did|schedule|live|trending)\b",
+    re.IGNORECASE,
+)
 _SYSTEM_RE = re.compile(
     r"\b(system info|system status|cpu|ram usage|my ram|memory usage|free memory|disk|storage|battery|uptime|what time|current time|what date|today'?s date)\b",
     re.IGNORECASE,
 )
 _MEMORY_RE = re.compile(
     r"\b(remember|save that|note that|store that|recall|memories|my preference|forget|erase|my favorite|my name is|i prefer|i like|i live|contact|phone|number)\b",
+    re.IGNORECASE,
+)
+_DISK_PATH_RE = re.compile(
+    r"\b(desktop|documents|downloads|delete|trash|recycle|move|rename|create folder|make folder|list directory|in folder)\b|[a-z]:[/\\]|\\\\",
     re.IGNORECASE,
 )
 _FILE_RE = re.compile(
@@ -52,6 +63,14 @@ _DESKTOP_RE = re.compile(
 )
 _MESSAGING_RE = re.compile(
     r"\b(whatsapp|message|msg|text|chat|dm|send)\b",
+    re.IGNORECASE,
+)
+_SCREEN_RE = re.compile(
+    r"\b(screen|screenshot|snapshot|displaying|displayed|showing|visible|on my display|on my computer|what (?:can|do) you see|what i (?:can )?see|current(?:ly)? open(?:ed)?|opened files?|opened folders?|folders? (?:are|is) open(?:ed)?|files? (?:are|is) open(?:ed)?|open folders?|open tabs?|current window|active window|current tab|youtube tab|vscode|vs code|this error|this code|this article|this file|this function|this line|that file|that video|that icon|first video|second video|third video|what am i looking at|look at|read screen|click on|click the|open file|open the file|open that|open it|click that|click it|icons?|sidebar|explorer|terminal|meaning of)\b",
+    re.IGNORECASE,
+)
+_FILENAME_RE = re.compile(
+    r"\b[\w\-]+\.(?:py|js|ts|tsx|jsx|md|txt|json|yaml|yml|html|css|ps1|sh|java|cpp|c|h|rs|go|sql|xml|csv|env|toml|ini|log)\b",
     re.IGNORECASE,
 )
 _CLOSE_RE = re.compile(r"\b(close|quit|exit|kill|terminate|stop|shut)\b", re.IGNORECASE)
@@ -82,6 +101,7 @@ def build_tool_bundle(
         *build_files_system_tools(settings),
         *build_memory_tools(sqlite_store, semantic_store),
         *messaging_tools,
+        *build_screen_reader_tools(settings),
     ]
     return ToolBundle(tools=tools, browser_manager=browser_manager, whatsapp_manager=whatsapp_manager)
 
@@ -116,15 +136,24 @@ def select_tools_for_messages(
     combined = " ".join(recent_text_parts)
     allowed = set(active_tool_names)
 
-    if _APPS_WEB_RE.search(combined):
+    screen_intent = bool(
+        _SCREEN_RE.search(combined)
+        or _FILENAME_RE.search(combined)
+        or (active_tool_names & {"read_screen", "screen_click"})
+    )
+
+    if _APPS_WEB_RE.search(combined) and not screen_intent:
         allowed.update({"open_application", "open_website", "search_google", "search_youtube"})
     if _BROWSER_RE.search(combined) or bool(active_tool_names & BROWSER_TOOL_NAMES):
         allowed.update(BROWSER_TOOL_NAMES)
+    elif _ONLINE_SEARCH_RE.search(combined):
+        # Bind only search/AI Mode tools (not interactive DOM click/inspect) to minimize LLM prefill tokens
+        allowed.update({"google_ai_search", "google_ai_followup", "web_find_official_site", "browser_open_url"})
     if _SYSTEM_RE.search(combined):
         allowed.add("get_system_info")
     if _MEMORY_RE.search(combined):
         allowed.update({"remember_fact", "recall_facts"})
-    if _FILE_RE.search(combined):
+    if _FILE_RE.search(combined) and (not screen_intent or _DISK_PATH_RE.search(combined)):
         allowed.update(
             {
                 "list_directory",
@@ -150,6 +179,8 @@ def select_tools_for_messages(
         )
     if _MESSAGING_RE.search(combined):
         allowed.update({"send_whatsapp_message", "open_application"})
+    if screen_intent:
+        allowed.update({"read_screen", "screen_click"})
     if _CLOSE_RE.search(combined):
         allowed.update({"close_application", "window_control"})
     if _FORGET_RE.search(combined):

@@ -34,8 +34,23 @@ def test_fast_path_safe_commands_and_fallthroughs(tmp_path: Path, monkeypatch) -
         # Destructive must NOT be intercepted
         assert await try_fast_path("close notepad", tool_map, settings) is None
         assert await try_fast_path("delete temp.txt", tool_map, settings) is None
+        assert await try_fast_path("click Pay Now", tool_map, settings) is None
         # Conversational must NOT be intercepted
         assert await try_fast_path("Tell me a joke about Python", tool_map, settings) is None
+
+        # Screen/file click fast-path calls screen_click with zero LLM wait
+        clicked_labels: list[dict] = []
+
+        async def _fake_click_screen_element(settings_arg, **kwargs) -> str:
+            clicked_labels.append(kwargs)
+            return f"Clicked {kwargs.get('label')}"
+
+        monkeypatch.setattr("velan.tools.screen_reader.click_screen_element", _fake_click_screen_element)
+        r_sr = await try_fast_path("Open screen reader file.", tool_map, settings)
+        assert r_sr == "Clicked screen reader file"
+        r_md = await try_fast_path("Open README.md", tool_map, settings)
+        assert r_md == "Clicked readme.md"
+        assert len(clicked_labels) == 2
 
         await sqlite_store.close()
 

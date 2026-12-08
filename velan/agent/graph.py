@@ -37,6 +37,7 @@ from velan.memory.semantic_store import SemanticMemoryStore
 from velan.memory.sqlite_store import SQLiteMemoryStore
 from velan.tools.registry import build_tool_bundle, select_tools_for_messages
 from velan.tools.safety import PermissionLevel, evaluate_tool_call
+from velan.tools.screen_reader import get_cached_screen_element
 
 logger = logging.getLogger(__name__)
 
@@ -44,17 +45,35 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?:\s+|$)|\n+")
 
 
 def select_recent_window(messages: list[AnyMessage], max_messages: int) -> list[AnyMessage]:
-    """Return a recent slice of messages starting cleanly at a HumanMessage boundary."""
+    """Return a recent slice of messages starting at a HumanMessage boundary and trim stale ToolMessages."""
     if len(messages) <= max_messages:
-        return list(messages)
-    window = list(messages[-max_messages:])
+        window = list(messages)
+    else:
+        raw_window = list(messages[-max_messages:])
+        start_idx = next((idx for idx, msg in enumerate(raw_window) if isinstance(msg, HumanMessage)), None)
+        if start_idx is not None:
+            window = raw_window[start_idx:]
+        else:
+            last_h = next((idx for idx in range(len(messages) - 1, -1, -1) if isinstance(messages[idx], HumanMessage)), None)
+            window = list(messages[last_h:]) if last_h is not None else raw_window
+
+    last_human_idx = next(
+        (idx for idx in range(len(window) - 1, -1, -1) if isinstance(window[idx], HumanMessage)),
+        -1,
+    )
+    compacted: list[AnyMessage] = []
     for idx, msg in enumerate(window):
-        if isinstance(msg, HumanMessage):
-            return window[idx:]
-    for idx in range(len(messages) - 1, -1, -1):
-        if isinstance(messages[idx], HumanMessage):
-            return list(messages[idx:])
-    return window
+        if idx < last_human_idx and isinstance(msg, ToolMessage) and isinstance(msg.content, str) and len(msg.content) > 180:
+            compacted.append(
+                ToolMessage(
+                    content=msg.content[:150].rstrip() + "...[trimmed]",
+                    tool_call_id=msg.tool_call_id,
+                    name=msg.name,
+                )
+            )
+        else:
+            compacted.append(msg)
+    return compacted
 
 
 def _parse_confirmation(value: Any) -> bool:
@@ -295,6 +314,15 @@ class VelanAgent:
                         elem_label = self.browser_manager.get_element_label(int(args["element_id"]))
                     except (TypeError, ValueError):
                         elem_label = ""
+                elif tc["name"] == "screen_click":
+                    if args.get("element_id") is not None:
+                        try:
+                            sc_el = get_cached_screen_element(int(args["element_id"]))
+                            elem_label = sc_el.label if sc_el is not None else ""
+                        except (TypeError, ValueError):
+                            elem_label = ""
+                    if not elem_label:
+                        elem_label = str(args.get("label", ""))
                 decisions.append(
                     (tc, evaluate_tool_call(tc["name"], args, settings, browser_element_label=elem_label))
                 )

@@ -322,7 +322,7 @@ class SpeakerVerifier:
         hybrid = 0.5 * centroid_sim + 0.5 * topk_sim
         return max(centroid_sim, hybrid)
 
-    def verify_wav_bytes(self, wav_bytes: bytes) -> tuple[bool, float]:
+    def verify_wav_bytes(self, wav_bytes: bytes, barge_in: bool = False) -> tuple[bool, float]:
         """Verify whether WAV bytes match the enrolled owner's voiceprint."""
         if self._voiceprint is None:
             return True, 1.0
@@ -336,8 +336,34 @@ class SpeakerVerifier:
             return False, 0.0
 
         score = self._score_embedding(emb)
-        return score >= self.effective_threshold(active_speech_s), score
+        if score >= self.effective_threshold(active_speech_s):
+            return True, score
 
-    async def verify_wav_bytes_async(self, wav_bytes: bytes) -> tuple[bool, float]:
+        # During TTS playback, speaker bleed can precede the owner's short barge-in ("wait...").
+        # Check overlapping 0.9s sub-windows (including the trailing tail) for the owner's voice.
+        if barge_in and len(processed) >= int(0.85 * 16000):
+            win = int(0.9 * 16000)
+            step = int(0.45 * 16000)
+            offsets = list(range(max(0, len(processed) - win), -1, -step))
+            best_win_score = score
+            win_thresh = self.effective_threshold(0.9)
+            for off in offsets:
+                seg = processed[off : off + win]
+                if len(seg) < int(0.5 * 16000) or float(np.sqrt(np.mean(seg**2))) < 0.025:
+                    continue
+                try:
+                    sub_emb = self._compute_raw_embedding(seg)
+                except ValueError:
+                    continue
+                sub_score = self._score_embedding(sub_emb)
+                if sub_score > best_win_score:
+                    best_win_score = sub_score
+                if sub_score >= win_thresh:
+                    return True, sub_score
+            return False, best_win_score
+
+        return False, score
+
+    async def verify_wav_bytes_async(self, wav_bytes: bytes, barge_in: bool = False) -> tuple[bool, float]:
         """Non-blocking speaker verification for the async voice loop."""
-        return await asyncio.to_thread(self.verify_wav_bytes, wav_bytes)
+        return await asyncio.to_thread(self.verify_wav_bytes, wav_bytes, barge_in)
