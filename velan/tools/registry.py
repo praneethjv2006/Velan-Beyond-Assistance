@@ -73,6 +73,14 @@ _FILENAME_RE = re.compile(
     r"\b[\w\-]+\.(?:py|js|ts|tsx|jsx|md|txt|json|yaml|yml|html|css|ps1|sh|java|cpp|c|h|rs|go|sql|xml|csv|env|toml|ini|log)\b",
     re.IGNORECASE,
 )
+_PROJECT_FIND_RE = re.compile(
+    r"\b(where is|find (?:the |my )?(?:folder|project|file|path|location)|locate|search (?:my )?(?:pc|computer|drive|disk|folders?|files?)|location of|new vs\s*code|new vscode|projects? folder)\b|\bopen\s+(?:the\s+|my\s+)?[\w\- ]+?\s+(?:folder|project)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SCREEN_VISUAL_RE = re.compile(
+    r"\b(screen|screenshot|snapshot|displaying|visible|what (?:can|do) you see|what i (?:can )?see|what am i looking at)\b",
+    re.IGNORECASE,
+)
 _CLOSE_RE = re.compile(r"\b(close|quit|exit|kill|terminate|stop|shut)\b", re.IGNORECASE)
 _FORGET_RE = re.compile(r"\b(forget|erase|remove|delete)\b", re.IGNORECASE)
 
@@ -136,14 +144,20 @@ def select_tools_for_messages(
     combined = " ".join(recent_text_parts)
     allowed = set(active_tool_names)
 
-    screen_intent = bool(
+    project_find_intent = bool(_PROJECT_FIND_RE.search(combined))
+    explicit_screen = bool(_EXPLICIT_SCREEN_VISUAL_RE.search(combined))
+    screen_intent = (
+        not project_find_intent or explicit_screen
+    ) and bool(
         _SCREEN_RE.search(combined)
         or _FILENAME_RE.search(combined)
         or (active_tool_names & {"read_screen", "screen_click"})
     )
 
-    if _APPS_WEB_RE.search(combined) and not screen_intent:
+    if _APPS_WEB_RE.search(combined) and not screen_intent and not project_find_intent:
         allowed.update({"open_application", "open_website", "search_google", "search_youtube"})
+    if project_find_intent:
+        allowed.update({"find_path", "open_local_path", "list_directory"})
     if _BROWSER_RE.search(combined) or bool(active_tool_names & BROWSER_TOOL_NAMES):
         allowed.update(BROWSER_TOOL_NAMES)
     elif _ONLINE_SEARCH_RE.search(combined):
@@ -156,6 +170,8 @@ def select_tools_for_messages(
     if _FILE_RE.search(combined) and (not screen_intent or _DISK_PATH_RE.search(combined)):
         allowed.update(
             {
+                "find_path",
+                "open_local_path",
                 "list_directory",
                 "read_text_file",
                 "create_folder",

@@ -115,3 +115,61 @@ def test_apps_and_web_tools_mocked(tmp_path: Path, monkeypatch) -> None:
     assert len(opened_urls) == 3
     assert "google.com/search" in opened_urls[1]
     assert "watch?v=dQw4w9WgXcQ" in opened_urls[2]
+
+
+def test_find_and_open_project_folder_in_new_vscode_window(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from langchain_core.messages import HumanMessage
+    from velan.tools import files_system
+    from velan.tools.registry import select_tools_for_messages
+    from velan.tools.safety import PermissionLevel, evaluate_tool_call
+
+    # Create mock Projects folder under tmp_path (skipping node_modules)
+    projects_dir = tmp_path / "Projects"
+    projects_dir.mkdir()
+    (projects_dir / "README.md").write_text("# My Projects", encoding="utf-8")
+    nm = tmp_path / "node_modules" / "Projects"
+    nm.mkdir(parents=True)
+
+    settings = VelanSettings(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs")
+    matches = files_system.find_matching_paths_sync(
+        "Project",
+        settings,
+        kind="folder",
+        search_roots=[tmp_path],
+    )
+    assert matches == [projects_dir.resolve()]
+
+    # Verify routing & safety tiers
+    assert evaluate_tool_call("find_path", {"query": "Projects"}, settings).level == PermissionLevel.SAFE
+    assert evaluate_tool_call("open_local_path", {"query_or_path": "Projects", "app": "vscode"}, settings).level == PermissionLevel.MODERATE
+
+    all_tools = list(_tool_map(tmp_path).values())
+    routed = select_tools_for_messages(
+        [HumanMessage(content="Open the Projects folder in a new VS Code window")],
+        all_tools,
+    )
+    routed_names = {t.name for t in routed}
+    assert {"find_path", "open_local_path"} <= routed_names
+    assert "read_screen" not in routed_names
+    assert "open_application" not in routed_names
+
+    # Verify launching new VS Code window (-n) on the found Projects folder
+    launched: list[list[str]] = []
+    monkeypatch.setattr(files_system, "_get_search_roots", lambda _s: [tmp_path])
+    monkeypatch.setattr(files_system, "_resolve_vscode_executable", lambda: r"C:\VSCode\Code.exe")
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kwargs: launched.append(list(cmd)) or object(),
+    )
+
+    tools = _tool_map(tmp_path)
+    out = asyncio.run(
+        tools["open_local_path"].ainvoke(
+            {"query_or_path": "Projects", "app": "vscode", "kind": "folder", "new_window": True}
+        )
+    )
+    assert "new VS Code window" in out
+    assert str(projects_dir.resolve()) in out
+    assert launched == [[r"C:\VSCode\Code.exe", "-n", str(projects_dir.resolve())]]

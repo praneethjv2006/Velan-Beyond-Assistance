@@ -34,6 +34,7 @@ class SafetyDecision:
 TOOL_PERMISSION_TIERS: dict[str, PermissionLevel] = {
     # Read-only / safe tools
     "get_system_info": PermissionLevel.SAFE,
+    "find_path": PermissionLevel.SAFE,
     "list_directory": PermissionLevel.SAFE,
     "read_text_file": PermissionLevel.SAFE,
     "get_volume": PermissionLevel.SAFE,
@@ -50,6 +51,7 @@ TOOL_PERMISSION_TIERS: dict[str, PermissionLevel] = {
     "read_screen": PermissionLevel.SAFE,
     # Moderate state changes (generally reversible)
     "open_application": PermissionLevel.MODERATE,
+    "open_local_path": PermissionLevel.MODERATE,
     "browser_open_url": PermissionLevel.MODERATE,
     "browser_interact": PermissionLevel.MODERATE,
     "set_volume": PermissionLevel.MODERATE,

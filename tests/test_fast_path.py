@@ -38,6 +38,31 @@ def test_fast_path_safe_commands_and_fallthroughs(tmp_path: Path, monkeypatch) -
         # Conversational must NOT be intercepted
         assert await try_fast_path("Tell me a joke about Python", tool_map, settings) is None
 
+        # Online knowledge queries must NOT trigger local find_path fast-path
+        assert await try_fast_path("where is Paris", tool_map, settings) is None
+        assert await try_fast_path("find out the weather", tool_map, settings) is None
+
+        # Project/folder find & open fast-path
+        folder_calls: list[dict] = []
+
+        monkeypatch.setattr(
+            "velan.tools.files_system.find_matching_paths_sync",
+            lambda query, settings_arg, kind="any", **kwargs: [Path("D:/Projects")],
+        )
+        r_find = await try_fast_path("where is the Projects folder", tool_map, settings)
+        assert r_find is not None and "Projects" in r_find
+
+        monkeypatch.setattr(
+            "velan.tools.files_system._open_local_path_sync",
+            lambda q, s, app="default", kind="any", new_window=True: (
+                folder_calls.append({"q": q, "app": app, "kind": kind, "new_window": new_window})
+                or f"Opened {q} in {app}"
+            ),
+        )
+        r_proj = await try_fast_path("open the Projects folder in a new vscode window", tool_map, settings)
+        assert r_proj == "Opened projects in vscode"
+        assert folder_calls == [{"q": "projects", "app": "vscode", "kind": "folder", "new_window": True}]
+
         # Screen/file click fast-path calls screen_click with zero LLM wait
         clicked_labels: list[dict] = []
 

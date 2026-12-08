@@ -85,7 +85,35 @@ async def try_fast_path(
     if lower in {"previous", "previous song", "previous track", "go back"}:
         return str(await tool_map["media_control"].ainvoke({"action": "previous_track"}))
 
-    # 4. Open known app alias, website shortcut, or visible file/screen item (<0.3s, 0 LLM calls)
+    # 4. Find/open local folders or projects (e.g. "open Projects folder in a new VS Code window")
+    m_find = re.fullmatch(
+        r"(?:where\s+is|find|locate)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(folder|project|directory|repo|file|path))?",
+        lower,
+    )
+    if m_find and "find_path" in tool_map:
+        q = m_find.group(1).strip()
+        k_word = (m_find.group(2) or "").lower()
+        if k_word or _FILE_EXT_RE.search(q):
+            kind = "folder" if k_word in {"folder", "project", "directory", "repo"} else ("file" if (k_word == "file" or _FILE_EXT_RE.search(q)) else "any")
+            if q and q not in {"my", "the"}:
+                return str(await tool_map["find_path"].ainvoke({"query": q, "kind": kind}))
+
+    m_open_folder = re.fullmatch(
+        r"(?:open|launch)\s+(?:the\s+|my\s+)?(.+?)\s+(folder|project)(?:\s+in\s+(?:a\s+)?(?:(new)\s+)?(vs\s*code|vscode|visual studio code|explorer)(?:\s+window)?)?",
+        lower,
+    )
+    if m_open_folder and "open_local_path" in tool_map and settings.auto_approve_moderate:
+        q = m_open_folder.group(1).strip()
+        app_raw = (m_open_folder.group(4) or "").strip()
+        app = "vscode" if "code" in app_raw else ("explorer" if app_raw == "explorer" else "default")
+        new_win = bool(m_open_folder.group(3)) or app == "vscode"
+        return str(
+            await tool_map["open_local_path"].ainvoke(
+                {"query_or_path": q, "app": app, "kind": "folder", "new_window": new_win}
+            )
+        )
+
+    # 5. Open known app alias, website shortcut, or visible file/screen item (<0.3s, 0 LLM calls)
     m_click = re.fullmatch(
         r"(?:(double)\s+click|click)(?:\s+on)?\s+(?:the\s+)?(.+)",
         lower,
