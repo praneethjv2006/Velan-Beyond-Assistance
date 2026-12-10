@@ -33,6 +33,7 @@ Velan is a local, privacy-focused Windows AI assistant. It listens to your voice
 - **Screen Reader & Click-by-ID (`read_screen`, `screen_click`):** Reads your active window (VS Code currently opened file, tabs, expanded/collapsed folders, icons, errors, or YouTube video titles) and clicks/opens visible items directly without spawning duplicate windows.
 - **Project/Folder Finder & File Summarizer (`find_path`, `open_local_path`, `read_text_file`):** Searches local drives for project/folder names (e.g., `"Open Projects folder in a new VS Code window"`), opens files, and reads/summarizes named files or `"current"` open editor files in plain English.
 - **User-Trained Multi-Step Fast Path (`save_routine`, `list_routines`, `delete_routine`):** Run any multi-step task once and say `"save that as study mode"` (or teach directly with `"when I say ..."`). Saying `"study mode"` or `"start study mode"` later replays all validated steps in < 1 second with **zero LLM calls** (use `/routines` in text mode to inspect).
+- **Proactive Background Alerts & Timers (`execution.py`, `main.py`):** Supports instant zero-LLM timers (`"set a timer for 5 minutes"`, `"remind me in 30 seconds to..."`, `"list timers"`, `"cancel timer"`) plus lightweight background monitoring that notifies you automatically when a timer expires, battery drops below `15%` (unplugged), or a browser/large download completes in `Downloads`.
 - **WhatsApp Top-2 Matching:** When sending a WhatsApp message, if a contact name is ambiguous, Velan reads out the top 1–2 matches and lets you pick `"first"`, `"second"`, or the contact name before confirming send.
 - **Google AI Mode + Backup Search:** Uses Google AI Mode (including follow-ups) for live questions, with automatic parallel fallback to regular web search and page extraction if blocked or unavailable.
 - **4-Level Safety Policy (`velan/tools/safety.py`):**
@@ -127,6 +128,7 @@ Run all commands from `D:\Velan`:
 
 - **LLM Speed, Routines & Tool Scoping (`registry.py`, `fast_path.py`, `graph.py`):**
   - **Zero-LLM Fast Path + Custom Routines:** Common commands (time, volume, media keys, opening apps/sites/visible screen files/folders) and your saved SQLite multi-step routines (`"save that as study mode"`) execute directly with zero Ollama calls.
+  - **Parallel Safe Tool Execution:** When the LLM calls multiple independent read-only/safe tools in one turn (e.g., `read_text_file` + `get_system_info`), `safe_tools_node` runs them concurrently with `asyncio.gather` while preserving message order and stopping cleanly on user interrupt.
   - **Smart Tool Binding & History Trimming:** Casual chat binds `0` tools; focused tasks bind only matching domain tools, and `select_recent_window` compacts long `ToolMessage` outputs from prior turns so CPU prefill stays fast.
   - **KV-Cache & Streaming:** Keeps a stable system prompt prefix, disables slow reasoning mode (`num_ctx=3072`, `num_predict=160`, `num_thread=8`), pre-warms Ollama in parallel during startup, and streams finished sentences into Piper TTS while the LLM is still generating.
 
@@ -139,8 +141,10 @@ Run all commands from `D:\Velan`:
   - **Speculative Parallel Fallback:** Starts `fallback_web_search_and_extract` (pooled `httpx` Bing + `ddgs` fallback) in parallel and cancels it if AI Mode succeeds — so fallback adds zero extra wait if AI Mode blocks or times out.
   - **Compact Context for Qwen 3.5 4B:** Strips Google nav chrome, caps AI Mode output (`950` chars, max `2` links), and trims fallback pages (`3` candidates, `600` chars each) so the LLM summarizes quickly.
 
-- **System & Memory (`sqlite_store.py`, `apps_web.py`, `files_system.py`):**
-  - Persistent SQLite WAL connection + in-memory fact cache, one-time Start Menu `.lnk` shortcut cache, and primed `psutil` CPU stats.
+- **System, Caching & Memory (`sqlite_store.py`, `apps_web.py`, `files_system.py`, `browser_agent.py`, `execution.py`, `main.py`):**
+  - **Persistent SQLite WAL & In-Memory Caches:** Keeps one persistent SQLite connection with an in-memory fact/routine cache, a Start Menu `.lnk` shortcut cache, and primed `psutil` CPU stats.
+  - **Path & Verified-URL Cache Across Turns:** Saves resolved folder/file locations (`path_cache`) and verified official website URLs (`verified_url_cache`, 7-day TTL) in SQLite so repeat lookups avoid rescanning drives or re-searching Bing, and automatically invalidates paths if moved, renamed, or deleted.
+  - **Proactive Background Event Injection (`ExecutionController` + `ProactiveEventMonitor`):** Polls `psutil.sensors_battery` and `Downloads` every `5 s` at near-zero CPU and schedules async `asyncio` timers. When an event fires, `inject_background_event` feeds it live into an active turn or wakes the idle `command_queue` without interrupting confirmation prompts.
 
 ---
 

@@ -18,8 +18,11 @@ from rich.panel import Panel
 from velan.agent.execution import (
     ExecutionController,
     OperationStoppedError,
+    ProactiveEventMonitor,
     classify_execution_control,
     get_current_controller,
+    parse_and_handle_timer_command,
+    parse_proactive_event,
     split_execution_control_prefix,
     use_controller,
 )
@@ -90,6 +93,14 @@ async def _speak(tts: Optional[PiperTTS], listener: Optional[VoiceListener], tex
         text,
         on_start=(lambda: listener.set_paused(True)) if listener else None,
         on_end=(lambda: listener.set_paused(False)) if listener else None,
+    )
+
+
+def _build_proactive_turn_prompt(source: str, event_text: str) -> str:
+    """Format a proactive background event concisely for the agent turn."""
+    return (
+        f"[Background Event ({source})] {event_text} "
+        "Notify the user briefly in one short sentence without calling unrelated tools."
     )
 
 
@@ -224,6 +235,8 @@ async def run_text_loop(
     confirm_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=4)
     exit_requested = asyncio.Event()
     awaiting_confirm = False
+    controller.bind_idle_queue(command_queue)
+    monitor = ProactiveEventMonitor(controller)
 
     async def _stdin_reader() -> None:
         while not exit_requested.is_set():
@@ -324,6 +337,7 @@ async def run_text_loop(
             await command_queue.put(line)
 
     reader_task = asyncio.create_task(_stdin_reader())
+    monitor_task = asyncio.create_task(monitor.run(exit_requested))
     try:
         console.print("\nYou> ", end="")
         while True:
@@ -333,35 +347,48 @@ async def run_text_loop(
                     break
                 continue
 
-            if user_text.lower() == "/facts":
-                facts = await sqlite_store.search_facts("", limit=20)
-                if not facts:
-                    console.print("[dim]No long-term facts stored yet.[/dim]")
-                else:
-                    for f in facts:
-                        console.print(f"- [bold]{f['key']}[/bold]: {f['value']} ({f['category']})")
-                console.print("\nYou> ", end="")
-                continue
-            if user_text.lower() == "/routines":
-                routines = await sqlite_store.list_routines()
-                if not routines:
-                    console.print("[dim]No saved routines yet.[/dim]")
-                else:
-                    for r in routines:
-                        seq = " -> ".join(s.get("tool", "?") for s in (r.get("steps") or []))
-                        console.print(f"- [bold]{r['trigger']}[/bold]: {seq} (used {r.get('use_count', 0)}x)")
-                console.print("\nYou> ", end="")
-                continue
-            if user_text.lower() == "/history":
-                turns = await sqlite_store.get_recent_turns(thread_id, limit=12)
-                for t in turns:
-                    console.print(f"[dim]{t['created_at']}[/dim] [bold]{t['role']}:[/bold] {t['content']}")
-                console.print("\nYou> ", end="")
-                continue
+            proactive = parse_proactive_event(user_text)
+            if proactive is not None:
+                source, event_text = proactive
+                console.print(f"\n[bold yellow][event ({source})][/bold yellow] {event_text}")
+                turn_input = _build_proactive_turn_prompt(source, event_text)
+            else:
+                if user_text.lower() == "/facts":
+                    facts = await sqlite_store.search_facts("", limit=20)
+                    if not facts:
+                        console.print("[dim]No long-term facts stored yet.[/dim]")
+                    else:
+                        for f in facts:
+                            console.print(f"- [bold]{f['key']}[/bold]: {f['value']} ({f['category']})")
+                    console.print("\nYou> ", end="")
+                    continue
+                if user_text.lower() == "/routines":
+                    routines = await sqlite_store.list_routines()
+                    if not routines:
+                        console.print("[dim]No saved routines yet.[/dim]")
+                    else:
+                        for r in routines:
+                            seq = " -> ".join(s.get("tool", "?") for s in (r.get("steps") or []))
+                            console.print(f"- [bold]{r['trigger']}[/bold]: {seq} (used {r.get('use_count', 0)}x)")
+                    console.print("\nYou> ", end="")
+                    continue
+                if user_text.lower() == "/history":
+                    turns = await sqlite_store.get_recent_turns(thread_id, limit=12)
+                    for t in turns:
+                        console.print(f"[dim]{t['created_at']}[/dim] [bold]{t['role']}:[/bold] {t['content']}")
+                    console.print("\nYou> ", end="")
+                    continue
+
+                timer_reply = parse_and_handle_timer_command(user_text, controller)
+                if timer_reply is not None:
+                    await _speak(tts, None, timer_reply)
+                    console.print("\nYou> ", end="")
+                    continue
+                turn_input = user_text
 
             async def _run_text_turn() -> tuple[str, Optional[dict]]:
                 with use_controller(controller):
-                    return await _handle_streaming_turn(agent, tts, None, user_text, thread_id)
+                    return await _handle_streaming_turn(agent, tts, None, turn_input, thread_id)
 
             op_task = asyncio.create_task(_run_text_turn())
             controller.begin(op_task)
@@ -371,6 +398,7 @@ async def run_text_loop(
                 while pending is not None:
                     await _speak(tts, None, reply)
                     awaiting_confirm = True
+                    controller.set_awaiting_confirmation(True)
                     console.print("Confirm [y/N]> ", end="")
                     while True:
                         ans = await confirm_queue.get()
@@ -379,6 +407,7 @@ async def run_text_loop(
                             continue
                         break
                     awaiting_confirm = False
+                    controller.set_awaiting_confirmation(False)
                     approved = _is_affirmative(ans) if ans is not None else False
 
                     async def _run_text_confirm() -> tuple[str, Optional[dict]]:
@@ -392,11 +421,13 @@ async def run_text_loop(
                         await _speak(tts, None, reply)
             except (OperationStoppedError, asyncio.CancelledError):
                 awaiting_confirm = False
+                controller.set_awaiting_confirmation(False)
                 await agent.cleanup_stopped_turn(thread_id)
                 if not exit_requested.is_set() or controller.is_stopping:
                     await _speak(tts, None, "Stopped.")
             finally:
                 awaiting_confirm = False
+                controller.set_awaiting_confirmation(False)
                 controller.finish()
 
             if exit_requested.is_set() and command_queue.empty():
@@ -407,12 +438,15 @@ async def run_text_loop(
         if exit_requested.is_set():
             await _speak(tts, None, "Goodbye.")
     finally:
-        if not reader_task.done():
-            reader_task.cancel()
-            try:
-                await reader_task
-            except BaseException:
-                pass
+        exit_requested.set()
+        controller.cancel_all_timers()
+        for bg_task in (monitor_task, reader_task):
+            if not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except BaseException:
+                    pass
 
 
 async def run_voice_loop(
@@ -448,6 +482,8 @@ async def run_voice_loop(
     speak_lock = asyncio.Lock()
     awaiting_confirm = False
     follow_up_until = 0.0
+    controller.bind_idle_queue(command_queue)
+    monitor = ProactiveEventMonitor(controller)
 
     async def _speak_locked(text: str) -> None:
         async with speak_lock:
@@ -616,6 +652,7 @@ async def run_voice_loop(
             await command_queue.put(command_text)
 
     listener_task = asyncio.create_task(_voice_listener_task())
+    monitor_task = asyncio.create_task(monitor.run(exit_requested))
     try:
         while True:
             command_text = await command_queue.get()
@@ -624,13 +661,25 @@ async def run_voice_loop(
                     break
                 continue
 
-            console.print(f"\n[bold green]You:[/bold green] {command_text}")
-            console.print("[magenta][thinking][/magenta]")
+            proactive = parse_proactive_event(command_text)
+            if proactive is not None:
+                source, event_text = proactive
+                console.print(f"\n[bold yellow][event ({source})][/bold yellow] {event_text}")
+                turn_input = _build_proactive_turn_prompt(source, event_text)
+            else:
+                console.print(f"\n[bold green]You:[/bold green] {command_text}")
+                timer_reply = parse_and_handle_timer_command(command_text, controller)
+                if timer_reply is not None:
+                    await _speak_locked(timer_reply)
+                    follow_up_until = time.monotonic() + settings.follow_up_window_s
+                    continue
+                console.print("[magenta][thinking][/magenta]")
+                turn_input = command_text
 
             async def _run_voice_turn() -> tuple[str, Optional[dict]]:
                 with use_controller(controller):
                     return await _handle_streaming_turn(
-                        agent, tts, listener, command_text, thread_id, allow_barge_in=True
+                        agent, tts, listener, turn_input, thread_id, allow_barge_in=True
                     )
 
             op_task = asyncio.create_task(_run_voice_turn())
@@ -642,6 +691,7 @@ async def run_voice_loop(
                     await _speak_locked(reply)
                     console.print("[bold yellow][awaiting owner voice confirmation: say yes or no][/bold yellow]")
                     awaiting_confirm = True
+                    controller.set_awaiting_confirmation(True)
                     confirm_text: Optional[str] = None
                     while True:
                         if controller.is_paused:
@@ -658,6 +708,7 @@ async def run_voice_loop(
                         confirm_text = candidate
                         break
                     awaiting_confirm = False
+                    controller.set_awaiting_confirmation(False)
 
                     if confirm_text is None:
                         approved = False
@@ -676,11 +727,13 @@ async def run_voice_loop(
                         await _speak_locked(reply)
             except (OperationStoppedError, asyncio.CancelledError):
                 awaiting_confirm = False
+                controller.set_awaiting_confirmation(False)
                 await agent.cleanup_stopped_turn(thread_id)
                 if not exit_requested.is_set():
                     await _speak_locked("Stopped.")
             finally:
                 awaiting_confirm = False
+                controller.set_awaiting_confirmation(False)
                 controller.finish()
 
             follow_up_until = time.monotonic() + settings.follow_up_window_s
@@ -691,13 +744,15 @@ async def run_voice_loop(
             await _speak_locked("Shutting down. Goodbye.")
     finally:
         exit_requested.set()
+        controller.cancel_all_timers()
         controller.stop()
-        if not listener_task.done():
-            listener_task.cancel()
-            try:
-                await listener_task
-            except BaseException:
-                pass
+        for bg_task in (monitor_task, listener_task):
+            if not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except BaseException:
+                    pass
         await listener.stop()
 
 

@@ -14,8 +14,11 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from velan.agent.execution import (
     ExecutionController,
     OperationStoppedError,
+    ProactiveEventMonitor,
     checkpoint_if_active,
     classify_execution_control,
+    parse_and_handle_timer_command,
+    parse_proactive_event,
     split_execution_control_prefix,
     sync_checkpoint_if_active,
     use_controller,
@@ -778,5 +781,197 @@ def test_voice_loop_wait_stops_tts_and_resteers_llm_with_new_input(tmp_path: Pat
         assert "Interstellar is a 2014 sci-fi movie." in tts.spoken_sentences
         assert "Kalki 2898 AD is a 2024 sci-fi film." in tts.spoken_sentences
         assert tts.interrupted_called >= 2
+
+    asyncio.run(_run())
+
+
+def test_proactive_background_event_injection_idle_and_running() -> None:
+    async def _run() -> None:
+        q: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=8)
+        ctrl = ExecutionController()
+        ctrl.bind_idle_queue(q)
+
+        # 1) While idle -> goes onto the main idle command_queue
+        assert ctrl.inject_background_event("Battery is at 12%.", source="battery") is True
+        idle_item = q.get_nowait()
+        assert parse_proactive_event(idle_item) == ("battery", "Battery is at 12%.")
+
+        # 2) While running -> injects live into _injected_messages
+        ctrl.begin()
+        assert ctrl.inject_background_event("Download finished: model.bin.", source="download") is True
+        assert q.empty()
+        live = ctrl.drain_injected_messages()
+        assert live == ["[Background Event (download)] Download finished: model.bin."]
+
+        # 3) While awaiting confirmation -> queued onto idle_queue so finish() won't discard it
+        ctrl.set_awaiting_confirmation(True)
+        assert ctrl.inject_background_event("Timer 'tea' expired.", source="timer") is True
+        assert parse_proactive_event(q.get_nowait()) == ("timer", "Timer 'tea' expired.")
+        ctrl.finish()
+
+        # 4) Deterministic timer commands & timer expiration
+        reply_set = parse_and_handle_timer_command("set a timer for 0.1 seconds for coffee", ctrl)
+        assert reply_set is not None and "coffee" in reply_set
+        assert len(ctrl.list_timers()) == 1
+
+        expired_payload = await asyncio.wait_for(q.get(), timeout=1.5)
+        parsed = parse_proactive_event(expired_payload)
+        assert parsed is not None
+        assert parsed[0] == "timer"
+        assert "coffee" in parsed[1]
+
+        # Schedule & cancel another timer
+        ctrl.schedule_timer(60.0, label="break")
+        assert len(ctrl.list_timers()) == 1
+        assert "Cancelled 1 timer." == parse_and_handle_timer_command("cancel timer break", ctrl)
+        assert ctrl.list_timers() == []
+        ctrl.cancel_all_timers()
+
+    asyncio.run(_run())
+
+
+def test_proactive_event_monitor_battery_and_downloads(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    async def _run() -> None:
+        dl_dir = tmp_path / "Downloads"
+        dl_dir.mkdir(parents=True)
+        existing_file = dl_dir / "old_file.zip"
+        existing_file.write_bytes(b"x" * 2048)
+
+        battery_state = {"percent": 45, "plugged": False}
+        q: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=16)
+        ctrl = ExecutionController()
+        ctrl.bind_idle_queue(q)
+
+        monitor = ProactiveEventMonitor(
+            ctrl,
+            downloads_dir=dl_dir,
+            battery_threshold=15,
+            poll_interval_s=0.05,
+            download_settle_s=0.2,
+            min_download_bytes=1024,
+            min_download_age_s=0.1,
+            battery_fn=lambda: SimpleNamespace(
+                percent=battery_state["percent"],
+                power_plugged=battery_state["plugged"],
+            ),
+        )
+
+        # Existing downloads must not trigger alerts; battery at 45% must not alert
+        assert monitor.check_battery_once() is None
+        assert monitor.check_downloads_once(now=1.0) == []
+
+        # Drop battery below 15% unplugged -> emits one-shot alert
+        battery_state["percent"] = 14
+        alert1 = monitor.check_battery_once()
+        assert alert1 is not None and "14%" in alert1
+        assert monitor.check_battery_once() is None  # no repeat spam while still low
+
+        # Plug in -> resets hysteresis; unplug at 11% -> alerts again
+        battery_state["plugged"] = True
+        assert monitor.check_battery_once() is None
+        battery_state["plugged"] = False
+        battery_state["percent"] = 11
+        alert2 = monitor.check_battery_once()
+        assert alert2 is not None and "11%" in alert2
+
+        # Simulate browser .crdownload completing into final file
+        cr = dl_dir / "installer.exe.crdownload"
+        cr.write_bytes(b"a" * 512)
+        assert monitor.check_downloads_once(now=10.0) == []
+        cr.unlink()
+        (dl_dir / "installer.exe").write_bytes(b"b" * 2048)
+        done1 = monitor.check_downloads_once(now=10.3)
+        assert len(done1) == 1 and "installer.exe" in done1[0]
+
+        # Simulate direct file appearing and stabilizing
+        iso = dl_dir / "ubuntu.iso"
+        iso.write_bytes(b"c" * 2048)
+        assert monitor.check_downloads_once(now=20.0) == []
+        assert monitor.check_downloads_once(now=20.25) == [
+            "Download finished: ubuntu.iso (2 KB) in Downloads."
+        ]
+
+        # Drain queued events and verify payloads
+        drained: list[tuple[str, str]] = []
+        while not q.empty():
+            parsed = parse_proactive_event(q.get_nowait())
+            assert parsed is not None
+            drained.append(parsed)
+        assert [src for src, _ in drained] == ["battery", "battery", "download", "download"]
+
+    asyncio.run(_run())
+
+
+def test_text_loop_receives_proactive_timer_and_battery_events(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from velan.agent import execution as exec_mod
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.received: list[str] = []
+            self.done_event = asyncio.Event()
+
+        async def stream_user_input(
+            self,
+            text: str,
+            sentence_queue: asyncio.Queue[Optional[str]],
+            thread_id: Optional[str] = None,
+        ) -> tuple[str, Optional[dict], bool]:
+            self.received.append(text)
+            if len(self.received) >= 2:
+                self.done_event.set()
+            await sentence_queue.put("Noted.")
+            await sentence_queue.put(None)
+            return "Noted.", None, True
+
+        async def cleanup_stopped_turn(self, thread_id: Optional[str] = None) -> None:
+            pass
+
+    monkeypatch.setattr(
+        exec_mod.psutil,
+        "sensors_battery",
+        lambda: SimpleNamespace(percent=12, power_plugged=False),
+    )
+    orig_init = ProactiveEventMonitor.__init__
+
+    def _fast_monitor_init(self, controller, **kwargs):
+        kwargs.setdefault("poll_interval_s", 0.05)
+        kwargs.setdefault("downloads_dir", tmp_path / "Downloads")
+        orig_init(self, controller, **kwargs)
+
+    monkeypatch.setattr(ProactiveEventMonitor, "__init__", _fast_monitor_init)
+
+    async def _run() -> None:
+        sqlite_store = SQLiteMemoryStore(tmp_path / "proactive_mem.db")
+        agent = _FakeAgent()
+        input_queue: asyncio.Queue[str] = asyncio.Queue()
+
+        def _fake_input(_prompt: str = "") -> str:
+            import time
+
+            while input_queue.empty():
+                time.sleep(0.01)
+            return input_queue.get_nowait()
+
+        monkeypatch.setattr("builtins.input", _fake_input)
+
+        async def _driver() -> None:
+            await input_queue.put("set a timer for 0.1 seconds for tea")
+            await asyncio.wait_for(agent.done_event.wait(), timeout=2.5)
+            await input_queue.put("/exit")
+
+        drv = asyncio.create_task(_driver())
+        await asyncio.wait_for(
+            run_text_loop(agent, None, sqlite_store, "t-proactive"),  # type: ignore[arg-type]
+            timeout=5.0,
+        )
+        await drv
+        await sqlite_store.close()
+
+        combined = "\n".join(agent.received)
+        assert "Background Event (battery)" in combined and "12%" in combined
+        assert "Background Event (timer)" in combined and "tea" in combined
 
     asyncio.run(_run())
