@@ -922,9 +922,10 @@ html, body {
 }
 
 .gyro-1 {
+  border-width: 2.5px;
   border-style: dashed;
-  border-color: rgba(0, 234, 255, 0.65);
-  animation: gyro-a 9s linear infinite;
+  border-color: rgba(0, 234, 255, 0.78);
+  animation: gyro-a 5.5s linear infinite;
 }
 
 .gyro-2 {
@@ -963,19 +964,21 @@ html, body {
   inset: 30px;
   background: repeating-conic-gradient(
     from 0deg,
-    rgba(0, 234, 255, 0.65) 0deg 2deg,
-    transparent 2deg 12deg
+    rgba(0, 234, 255, 0.72) 0deg 2.2deg,
+    transparent 2.2deg 12deg
   );
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 8px), #000 calc(100% - 7px));
   mask: radial-gradient(farthest-side, transparent calc(100% - 8px), #000 calc(100% - 7px));
-  animation: spin-ccw 24s linear infinite;
+  transform-style: preserve-3d;
+  animation: spin-ccw 11s linear infinite;
 }
 
 .reticle-mid {
   inset: 44px;
-  border: 3px dashed rgba(0, 234, 255, 0.6);
+  border: 3px dashed rgba(0, 234, 255, 0.72);
   border-right-color: transparent;
-  animation: spin-cw 6.5s linear infinite;
+  transform-style: preserve-3d;
+  animation: horiz-orbit 6s linear infinite;
 }
 
 .orb-core {
@@ -1018,21 +1021,25 @@ html, body {
 .orb-bars {
   display: flex;
   align-items: center;
-  gap: 3px;
-  height: 18px;
+  justify-content: center;
+  gap: 2.5px;
+  height: 22px;
+  max-width: 110px;
 }
 
 .orb-bars span {
   width: 3px;
-  height: 5px;
-  border-radius: 3px;
+  height: 6px;
+  border-radius: 2px;
   background: var(--cyan);
-  box-shadow: 0 0 8px var(--cyan);
-  opacity: 0.55;
+  box-shadow: 0 0 7px var(--cyan);
+  opacity: 0.85;
+  animation: pulse-bar 1.15s ease-in-out infinite;
+  will-change: height, opacity;
 }
 
 /* Status Animations */
-body[data-status="listening"] .orb-bars span { animation: pulse-bar 1.05s ease-in-out infinite; }
+body[data-status="listening"] .orb-bars span { animation-duration: 0.85s; opacity: 0.95; }
 body[data-status="running"] .orb-core,
 body[data-status="thinking"] .orb-core {
   border-color: var(--purple);
@@ -1040,13 +1047,14 @@ body[data-status="thinking"] .orb-core {
 }
 body[data-status="running"] .reticle-mid,
 body[data-status="thinking"] .reticle-mid {
-  animation-duration: 2.2s;
+  animation-duration: 2.6s;
   border-color: var(--purple);
 }
 body[data-status="running"] .orb-bars span,
 body[data-status="thinking"] .orb-bars span,
-body[data-status="speaking"] .orb-bars span {
-  animation: pulse-bar 0.5s ease-in-out infinite;
+body[data-status="speaking"] .orb-bars span,
+body[data-status="running_tool"] .orb-bars span {
+  animation-duration: 0.48s;
   opacity: 1;
 }
 body[data-status="speaking"] .orb-core,
@@ -1060,7 +1068,8 @@ body[data-status="awaiting_confirm"] .orb-core {
   box-shadow: 0 0 36px rgba(255, 190, 46, 0.58), inset 0 0 24px rgba(255, 190, 46, 0.3);
 }
 body[data-status="paused"] .gyro-ring,
-body[data-status="paused"] .hud-reticle {
+body[data-status="paused"] .hud-reticle,
+body[data-status="paused"] .orb-bars span {
   animation-play-state: paused;
 }
 body[data-status="stopped"] .orb-core {
@@ -1068,13 +1077,18 @@ body[data-status="stopped"] .orb-core {
   box-shadow: 0 0 38px rgba(255, 59, 92, 0.65), inset 0 0 24px rgba(255, 59, 92, 0.35);
 }
 
-.orb-bars span:nth-child(2) { animation-delay: 0.08s; }
-.orb-bars span:nth-child(3) { animation-delay: 0.16s; }
-.orb-bars span:nth-child(4) { animation-delay: 0.24s; }
-.orb-bars span:nth-child(5) { animation-delay: 0.32s; }
-.orb-bars span:nth-child(6) { animation-delay: 0.24s; }
-.orb-bars span:nth-child(7) { animation-delay: 0.16s; }
-.orb-bars span:nth-child(8) { animation-delay: 0.08s; }
+.orb-bars span:nth-child(1) { animation-delay: 0.00s; }
+.orb-bars span:nth-child(2) { animation-delay: 0.09s; }
+.orb-bars span:nth-child(3) { animation-delay: 0.18s; }
+.orb-bars span:nth-child(4) { animation-delay: 0.27s; }
+.orb-bars span:nth-child(5) { animation-delay: 0.36s; }
+.orb-bars span:nth-child(6) { animation-delay: 0.45s; }
+.orb-bars span:nth-child(7) { animation-delay: 0.45s; }
+.orb-bars span:nth-child(8) { animation-delay: 0.36s; }
+.orb-bars span:nth-child(9) { animation-delay: 0.27s; }
+.orb-bars span:nth-child(10) { animation-delay: 0.18s; }
+.orb-bars span:nth-child(11) { animation-delay: 0.09s; }
+.orb-bars span:nth-child(12) { animation-delay: 0.00s; }
 
 /* Center Control Console */
 .core-console {
@@ -1543,12 +1557,22 @@ body[data-status="stopped"] .status-value { background: rgba(255, 59, 92, 0.24);
 }
 .send-btn:hover { background: rgba(0, 234, 255, 0.32); box-shadow: 0 0 14px rgba(0, 234, 255, 0.3); }
 
-@keyframes spin-cw { to { transform: rotate(360deg); } }
-@keyframes spin-ccw { to { transform: rotate(-360deg); } }
+@keyframes spin-cw {
+  from { transform: translateZ(18px) rotateZ(0deg); }
+  to { transform: translateZ(18px) rotateZ(360deg); }
+}
+@keyframes spin-ccw {
+  from { transform: translateZ(18px) rotateZ(0deg); }
+  to { transform: translateZ(18px) rotateZ(-360deg); }
+}
+@keyframes horiz-orbit {
+  0% { transform: translateZ(20px) rotateX(12deg) rotateY(0deg) rotateZ(0deg); }
+  100% { transform: translateZ(20px) rotateX(12deg) rotateY(360deg) rotateZ(360deg); }
+}
 
 @keyframes gyro-a {
-  0% { transform: rotateX(66deg) rotateY(18deg) rotateZ(0deg); }
-  100% { transform: rotateX(66deg) rotateY(18deg) rotateZ(360deg); }
+  0% { transform: rotateX(75deg) rotateY(0deg) rotateZ(0deg); }
+  100% { transform: rotateX(75deg) rotateY(0deg) rotateZ(360deg); }
 }
 @keyframes gyro-b {
   0% { transform: rotateX(-58deg) rotateY(32deg) rotateZ(360deg); }
@@ -1563,8 +1587,10 @@ body[data-status="stopped"] .status-value { background: rgba(255, 59, 92, 0.24);
   50% { transform: scale(1.06); opacity: 0.9; }
 }
 @keyframes pulse-bar {
-  0%, 100% { height: 5px; opacity: 0.45; }
-  50% { height: 17px; opacity: 1; }
+  0%, 100% { height: 5px; opacity: 0.55; }
+  35% { height: 20px; opacity: 1; }
+  65% { height: 9px; opacity: 0.8; }
+  85% { height: 15px; opacity: 0.95; }
 }
 @keyframes pulse-dot {
   0%, 100% { opacity: 0.4; transform: scale(0.9); }
