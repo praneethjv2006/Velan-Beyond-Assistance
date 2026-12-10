@@ -310,3 +310,66 @@ def test_google_ai_mode_followup_and_web_fallback(tmp_path: Path, monkeypatch) -
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_official_site_sqlite_cache_persists_across_restarts(tmp_path: Path, monkeypatch) -> None:
+    from velan.memory.sqlite_store import SQLiteMemoryStore
+    from velan.tools import browser_agent
+    from velan.tools.web_verifier import SearchCandidate
+
+    calls = 0
+
+    async def _fake_find(site_name: str, task_context: str = ""):
+        nonlocal calls
+        calls += 1
+        return [
+            SearchCandidate(
+                title="GitHub · Build and ship software",
+                url="https://github.com/",
+                domain="github.com",
+                base_domain="github.com",
+                snippet="GitHub is where people build software.",
+                score=9.5,
+                notes=["Exact brand match"],
+            )
+        ]
+
+    monkeypatch.setattr(browser_agent, "find_official_site_candidates", _fake_find)
+
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        browser_headless=True,
+    )
+    db_path = tmp_path / "mem.db"
+
+    async def _run() -> None:
+        sqlite1 = SQLiteMemoryStore(db_path)
+        await sqlite1.initialize()
+        tools1, mgr1 = build_browser_tools(settings, sqlite_store=sqlite1)
+        t1 = {t.name: t for t in tools1}
+        try:
+            res1 = await t1["web_find_official_site"].ainvoke(
+                {"site_name": "github", "task_context": "repos"}
+            )
+            assert "https://github.com/" in res1
+            assert calls == 1
+        finally:
+            await mgr1.close()
+            await sqlite1.close()
+
+        sqlite2 = SQLiteMemoryStore(db_path)
+        await sqlite2.initialize()
+        tools2, mgr2 = build_browser_tools(settings, sqlite_store=sqlite2)
+        t2 = {t.name: t for t in tools2}
+        try:
+            res2 = await t2["web_find_official_site"].ainvoke(
+                {"site_name": "GitHub", "task_context": "Repos"}
+            )
+            assert "https://github.com/" in res2
+            assert calls == 1
+        finally:
+            await mgr2.close()
+            await sqlite2.close()
+
+    asyncio.run(_run())

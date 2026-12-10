@@ -12,7 +12,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Optional
 
 import psutil
 from langchain_core.tools import BaseTool, tool
@@ -21,6 +21,9 @@ from send2trash import send2trash
 from velan.agent.execution import sync_checkpoint_if_active
 from velan.config import VelanSettings
 from velan.tools.safety import is_protected_path, resolve_user_path
+
+if TYPE_CHECKING:
+    from velan.memory.sqlite_store import SQLiteMemoryStore
 
 # Prime psutil CPU percentage counter once at import so subsequent reads are instant (0 ms).
 psutil.cpu_percent(interval=None)
@@ -294,6 +297,7 @@ def _move_or_rename_sync(source: str, destination: str, settings: VelanSettings)
         return f"Source path '{src}' does not exist."
     dst.parent.mkdir(parents=True, exist_ok=True)
     moved = shutil.move(str(src), str(dst))
+    _PATH_MATCH_CACHE.clear()
     return f"Moved '{src.name}' to '{moved}'."
 
 
@@ -304,6 +308,7 @@ def _delete_to_recycle_bin_sync(path: str, settings: VelanSettings) -> str:
     if not target.exists():
         return f"Path '{target}' does not exist."
     send2trash(str(target))
+    _PATH_MATCH_CACHE.clear()
     return f"Moved '{target}' to the Recycle Bin."
 
 
@@ -575,8 +580,43 @@ def _open_local_path_sync(
     return f"Found and opened '{target}'."
 
 
-def build_files_system_tools(settings: VelanSettings) -> list[BaseTool]:
+def _is_explicit_path_string(query: str) -> bool:
+    return any(sep in query for sep in ("\\", "/", ":"))
+
+
+def _extract_quoted_existing_path(result: str) -> Optional[Path]:
+    match = re.search(r"'([^']+)'", result)
+    if not match:
+        return None
+    candidate = Path(match.group(1))
+    return candidate if candidate.exists() else None
+
+
+def _extract_read_header_path(result: str) -> Optional[Path]:
+    match = re.match(
+        r"^File:\s+(.+?)(?:\s+\(\d+\s+lines\))?(?:\s+\(opened.*?\))?\r?\n",
+        result,
+    )
+    if not match:
+        return None
+    candidate = Path(match.group(1).strip())
+    return candidate if candidate.exists() and candidate.is_file() else None
+
+
+def build_files_system_tools(
+    settings: VelanSettings,
+    sqlite_store: Optional["SQLiteMemoryStore"] = None,
+) -> list[BaseTool]:
     """Create file, folder, and system information tools."""
+
+    async def _remember_path(query: str, target: Path) -> None:
+        if sqlite_store is None or _is_explicit_path_string(query):
+            return
+        cleaned = _clean_path_query(query)
+        if not cleaned:
+            return
+        resolved_kind = "folder" if target.is_dir() else "file"
+        await sqlite_store.upsert_cached_path(cleaned, target, kind=resolved_kind)
 
     @tool
     async def get_system_info() -> str:
@@ -594,9 +634,16 @@ def build_files_system_tools(settings: VelanSettings) -> list[BaseTool]:
             query: Folder, project, or file name to locate (e.g. 'Projects', 'Velan', 'resume.pdf').
             kind: 'any' (default), 'folder', or 'file'.
         """
+        cleaned = _clean_path_query(query)
+        if sqlite_store is not None and cleaned and not _is_explicit_path_string(query):
+            cached = await sqlite_store.get_cached_path(cleaned, kind=kind)
+            if cached is not None:
+                return f"Found matching path(s):\n- {cached}"
+
         matches = await asyncio.to_thread(find_matching_paths_sync, query, settings, kind)
         if not matches:
             return f"No folders or files found matching '{query}'."
+        await _remember_path(query, matches[0])
         return "Found matching path(s):\n" + "\n".join(f"- {p}" for p in matches)
 
     @tool
@@ -614,7 +661,21 @@ def build_files_system_tools(settings: VelanSettings) -> list[BaseTool]:
             kind: 'any' (default), 'folder', or 'file'.
             new_window: When app='vscode', True opens a new VS Code window (-n), False reuses current (-r).
         """
-        return await asyncio.to_thread(_open_local_path_sync, query_or_path, settings, app, kind, new_window)
+        lookup = query_or_path
+        cleaned = _clean_path_query(query_or_path)
+        used_cache = False
+        if sqlite_store is not None and cleaned and not _is_explicit_path_string(query_or_path):
+            cached = await sqlite_store.get_cached_path(cleaned, kind=kind)
+            if cached is not None:
+                lookup = str(cached)
+                used_cache = True
+
+        result = await asyncio.to_thread(_open_local_path_sync, lookup, settings, app, kind, new_window)
+        if not used_cache and sqlite_store is not None:
+            resolved = _extract_quoted_existing_path(result)
+            if resolved is not None:
+                await _remember_path(query_or_path, resolved)
+        return result
 
     @tool
     async def list_directory(path: str = "desktop", max_items: int = 40) -> str:
@@ -634,7 +695,38 @@ def build_files_system_tools(settings: VelanSettings) -> list[BaseTool]:
             max_chars: Maximum characters to return (large files keep intro, key definitions, and ending).
             open_in_app: Set to 'vscode', 'notepad', or 'default' if asked to also open the file while reading it.
         """
-        return await asyncio.to_thread(_read_text_file_sync, path, max_chars, settings, open_in_app)
+        raw = (path or "").strip()
+        is_alias = raw.lower() in {
+            "",
+            "current",
+            "this file",
+            "current file",
+            "opened file",
+            "active file",
+            "currently opened file",
+        }
+        lookup = path
+        used_cache = False
+        if (
+            sqlite_store is not None
+            and not is_alias
+            and not _is_explicit_path_string(raw)
+            and not resolve_user_path(raw).exists()
+            and not (settings.project_root / raw).exists()
+        ):
+            cleaned = _clean_path_query(raw)
+            if cleaned:
+                cached = await sqlite_store.get_cached_path(cleaned, kind="file")
+                if cached is not None:
+                    lookup = str(cached)
+                    used_cache = True
+
+        result = await asyncio.to_thread(_read_text_file_sync, lookup, max_chars, settings, open_in_app)
+        if not used_cache and sqlite_store is not None and not is_alias:
+            resolved = _extract_read_header_path(result)
+            if resolved is not None:
+                await _remember_path(raw, resolved)
+        return result
 
     @tool
     async def create_folder(path: str) -> str:
@@ -649,12 +741,19 @@ def build_files_system_tools(settings: VelanSettings) -> list[BaseTool]:
     @tool
     async def move_or_rename_path(source: str, destination: str) -> str:
         """Move or rename a file or folder."""
-        return await asyncio.to_thread(_move_or_rename_sync, source, destination, settings)
+        result = await asyncio.to_thread(_move_or_rename_sync, source, destination, settings)
+        if sqlite_store is not None and result.startswith("Moved "):
+            await sqlite_store.invalidate_cached_paths(path=resolve_user_path(source))
+            await sqlite_store.invalidate_cached_paths(path=resolve_user_path(destination))
+        return result
 
     @tool
     async def delete_to_recycle_bin(path: str) -> str:
         """Move a file or folder to the Windows Recycle Bin. Always requires user confirmation."""
-        return await asyncio.to_thread(_delete_to_recycle_bin_sync, path, settings)
+        result = await asyncio.to_thread(_delete_to_recycle_bin_sync, path, settings)
+        if sqlite_store is not None and result.startswith("Moved "):
+            await sqlite_store.invalidate_cached_paths(path=resolve_user_path(path))
+        return result
 
     return [
         get_system_info,

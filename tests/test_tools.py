@@ -257,3 +257,85 @@ def test_read_file_smart_resolution_current_editor_and_summary_routing(tmp_path:
         )
     }
     assert {"read_text_file", "read_screen"} <= q3
+
+
+def test_persistent_path_cache_and_invalidation(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    from velan.tools import files_system
+
+    proj_dir = tmp_path / "Projects" / "DemoApp"
+    proj_dir.mkdir(parents=True)
+    notes = proj_dir / "readme_notes.txt"
+    notes.write_text("Hello persistent cache", encoding="utf-8")
+
+    monkeypatch.setattr(files_system, "_get_search_roots", lambda _settings: [tmp_path])
+    files_system._PATH_MATCH_CACHE.clear()
+
+    real_find = files_system.find_matching_paths_sync
+    scan_queries: list[str] = []
+
+    def _counting_find(query, settings, kind="any", max_results=6, time_budget_s=1.6, search_roots=None):
+        scan_queries.append(query)
+        return real_find(
+            query,
+            settings,
+            kind=kind,
+            max_results=max_results,
+            time_budget_s=time_budget_s,
+            search_roots=search_roots,
+        )
+
+    monkeypatch.setattr(files_system, "find_matching_paths_sync", _counting_find)
+
+    settings = VelanSettings(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs")
+    db_path = tmp_path / "mem.db"
+
+    async def _run() -> None:
+        sqlite1 = SQLiteMemoryStore(db_path)
+        await sqlite1.initialize()
+        sem1 = SemanticMemoryStore(tmp_path / "chroma", enabled=False)
+        t1 = {t.name: t for t in build_all_tools(settings, sqlite1, sem1)}
+        try:
+            res_folder = await t1["find_path"].ainvoke({"query": "DemoApp", "kind": "folder"})
+            assert str(proj_dir.resolve()) in res_folder
+            assert len(scan_queries) == 1
+
+            res_file = await t1["read_text_file"].ainvoke({"path": "readme_notes.txt"})
+            assert "Hello persistent cache" in res_file
+            assert len(scan_queries) == 2
+        finally:
+            await sqlite1.close()
+
+        # Simulate process restart by clearing in-memory cache and opening a fresh store
+        files_system._PATH_MATCH_CACHE.clear()
+        sqlite2 = SQLiteMemoryStore(db_path)
+        await sqlite2.initialize()
+        sem2 = SemanticMemoryStore(tmp_path / "chroma", enabled=False)
+        t2 = {t.name: t for t in build_all_tools(settings, sqlite2, sem2)}
+        try:
+            cached_folder = await t2["find_path"].ainvoke({"query": "demoapp", "kind": "folder"})
+            assert str(proj_dir.resolve()) in cached_folder
+            assert len(scan_queries) == 2
+
+            cached_file = await t2["read_text_file"].ainvoke({"path": "readme_notes.txt"})
+            assert "Hello persistent cache" in cached_file
+            assert len(scan_queries) == 2
+
+            # Moving the file must invalidate its cached path
+            renamed = proj_dir / "renamed_notes.txt"
+            move_res = await t2["move_or_rename_path"].ainvoke(
+                {"source": str(notes), "destination": str(renamed)}
+            )
+            assert move_res.startswith("Moved ")
+            assert await sqlite2.get_cached_path("readme_notes.txt", kind="file") is None
+
+            # Deleting folder externally must auto-invalidate stale entry on next lookup
+            shutil.rmtree(proj_dir)
+            missing_res = await t2["find_path"].ainvoke({"query": "DemoApp", "kind": "folder"})
+            assert "No folders or files found matching" in missing_res
+            assert len(scan_queries) == 3
+            assert await sqlite2.get_cached_path("DemoApp", kind="folder") is None
+        finally:
+            await sqlite2.close()
+
+    asyncio.run(_run())

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 from urllib.parse import quote_plus
 
 from langchain_core.tools import BaseTool, tool
@@ -14,10 +14,14 @@ from velan.agent.execution import checkpoint_if_active
 from velan.config import VelanSettings
 from velan.tools.safety import validate_http_url
 from velan.tools.web_verifier import (
+    SearchCandidate,
     fallback_web_search_and_extract,
     find_official_site_candidates,
     format_candidates_report,
 )
+
+if TYPE_CHECKING:
+    from velan.memory.sqlite_store import SQLiteMemoryStore
 
 logger = logging.getLogger(__name__)
 
@@ -663,6 +667,7 @@ class BrowserSessionManager:
 
 def build_browser_tools(
     settings: VelanSettings,
+    sqlite_store: Optional["SQLiteMemoryStore"] = None,
 ) -> tuple[list[BaseTool], BrowserSessionManager]:
     """Create official-site verification and interactive Playwright browser tools."""
     manager = BrowserSessionManager(settings)
@@ -680,7 +685,36 @@ def build_browser_tools(
     @tool
     async def web_find_official_site(site_name: str, task_context: str = "") -> str:
         """Backup search tool: find and verify official website URLs for a brand, service, or topic when Google AI Mode is insufficient."""
+        if sqlite_store is not None:
+            cached = await sqlite_store.get_cached_official_site(
+                site_name, task_context=task_context
+            )
+            if cached is not None:
+                candidate = SearchCandidate(
+                    title=cached["title"],
+                    url=cached["url"],
+                    domain=cached["domain"],
+                    base_domain=cached["base_domain"],
+                    snippet=cached["snippet"],
+                    score=float(cached["score"]),
+                    notes=list(cached.get("notes", [])),
+                )
+                return format_candidates_report(site_name, [candidate])
+
         candidates = await find_official_site_candidates(site_name, task_context=task_context)
+        if sqlite_store is not None and candidates and candidates[0].score >= 3.0:
+            top = candidates[0]
+            await sqlite_store.upsert_cached_official_site(
+                site_name,
+                task_context,
+                title=top.title,
+                url=top.url,
+                domain=top.domain,
+                base_domain=top.base_domain,
+                snippet=top.snippet,
+                score=top.score,
+                notes=top.notes,
+            )
         return format_candidates_report(site_name, candidates)
 
     @tool

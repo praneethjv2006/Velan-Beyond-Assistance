@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, Optional
@@ -23,6 +24,26 @@ def normalize_routine_trigger(trigger: str) -> str:
     return cleaned
 
 
+def normalize_cache_query(query: str) -> str:
+    """Normalize a path or URL lookup query for consistent cache keys."""
+    return re.sub(r"\s+", " ", query.strip().lower())
+
+
+def _normalize_cache_kind(kind: str) -> str:
+    norm = (kind or "any").strip().lower() or "any"
+    if norm == "folder":
+        return "dir"
+    return norm
+
+
+def _path_cache_key(query: str, kind: str = "any") -> str:
+    return f"{_normalize_cache_kind(kind)}::{normalize_cache_query(query)}"
+
+
+def _url_cache_key(site_name: str, task_context: str = "") -> str:
+    return f"{normalize_cache_query(site_name)}::{normalize_cache_query(task_context)}"
+
+
 class SQLiteMemoryStore:
     """Async SQLite persistence for Velan long-term facts and session logs."""
 
@@ -33,6 +54,8 @@ class SQLiteMemoryStore:
         self._lock = asyncio.Lock()
         self._facts_cache: Optional[list[dict[str, Any]]] = None
         self._routines_cache: Optional[dict[str, dict[str, Any]]] = None
+        self._path_cache: Optional[dict[str, dict[str, Any]]] = None
+        self._url_cache: Optional[dict[str, dict[str, Any]]] = None
 
     async def initialize(self) -> None:
         """Open persistent WAL-mode connection and create tables if needed."""
@@ -80,6 +103,35 @@ class SQLiteMemoryStore:
                 );
                 """
             )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS path_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    query TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    resolved_path TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS verified_url_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    site_name TEXT NOT NULL,
+                    task_context TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    base_domain TEXT NOT NULL,
+                    snippet TEXT NOT NULL,
+                    score REAL NOT NULL,
+                    notes_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
             await conn.commit()
             self._conn = conn
 
@@ -91,6 +143,8 @@ class SQLiteMemoryStore:
                 self._conn = None
             self._facts_cache = None
             self._routines_cache = None
+            self._path_cache = None
+            self._url_cache = None
 
     async def _get_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
@@ -311,3 +365,265 @@ class SQLiteMemoryStore:
             await conn.commit()
             self._routines_cache = None
             return cursor.rowcount > 0
+
+    async def _load_path_cache(self) -> dict[str, dict[str, Any]]:
+        if self._path_cache is not None:
+            return self._path_cache
+        conn = await self._get_conn()
+        async with self._lock:
+            if self._path_cache is not None:
+                return self._path_cache
+            async with conn.execute(
+                "SELECT cache_key, query, kind, resolved_path, hit_count, updated_at FROM path_cache;"
+            ) as cursor:
+                rows = await cursor.fetchall()
+            loaded: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                loaded[row["cache_key"]] = dict(row)
+            self._path_cache = loaded
+            return loaded
+
+    async def get_cached_path(self, query: str, kind: str = "any") -> Optional[Path]:
+        """Return a live cached local Path for a query, auto-invalidating missing targets."""
+        norm_q = normalize_cache_query(query)
+        if not norm_q:
+            return None
+        norm_kind = _normalize_cache_kind(kind)
+        cache = await self._load_path_cache()
+
+        probe_kinds = [norm_kind]
+        if norm_kind == "any":
+            probe_kinds.extend(["dir", "file"])
+        elif norm_kind in {"dir", "file"}:
+            probe_kinds.append("any")
+
+        for k in probe_kinds:
+            key = f"{k}::{norm_q}"
+            entry = cache.get(key)
+            if entry is None:
+                continue
+            candidate = Path(entry["resolved_path"])
+            if not candidate.exists():
+                await self.invalidate_cached_paths(path=candidate)
+                continue
+            if norm_kind == "dir" and not candidate.is_dir():
+                continue
+            if norm_kind == "file" and not candidate.is_file():
+                continue
+            return candidate
+        return None
+
+    async def upsert_cached_path(
+        self, query: str, resolved_path: Path | str, kind: str = "any"
+    ) -> None:
+        """Persist a resolved folder/file path for a lookup query."""
+        norm_q = normalize_cache_query(query)
+        if not norm_q:
+            return
+        norm_kind = _normalize_cache_kind(kind)
+        key = f"{norm_kind}::{norm_q}"
+        path_str = str(Path(resolved_path))
+        now = _utc_now_iso()
+        conn = await self._get_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO path_cache (cache_key, query, kind, resolved_path, hit_count, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    query = excluded.query,
+                    kind = excluded.kind,
+                    resolved_path = excluded.resolved_path,
+                    hit_count = path_cache.hit_count + 1,
+                    updated_at = excluded.updated_at;
+                """,
+                (key, norm_q, norm_kind, path_str, now),
+            )
+            await conn.commit()
+            if self._path_cache is not None:
+                prev_hits = int(self._path_cache.get(key, {}).get("hit_count", 0))
+                self._path_cache[key] = {
+                    "cache_key": key,
+                    "query": norm_q,
+                    "kind": norm_kind,
+                    "resolved_path": path_str,
+                    "hit_count": prev_hits + 1,
+                    "updated_at": now,
+                }
+
+    async def invalidate_cached_paths(
+        self, path: Path | str | None = None, query: str | None = None
+    ) -> int:
+        """Remove stale cached path entries matching a moved/deleted path or query."""
+        cache = await self._load_path_cache()
+        keys_to_delete: list[str] = []
+
+        target_norm = (
+            os.path.normcase(os.path.abspath(str(path))) if path is not None else None
+        )
+        target_prefix = (
+            target_norm.rstrip("\\/") + os.sep if target_norm is not None else None
+        )
+        norm_q = normalize_cache_query(query) if query else None
+
+        for key, entry in cache.items():
+            if target_norm is not None:
+                entry_norm = os.path.normcase(os.path.abspath(entry["resolved_path"]))
+                if entry_norm == target_norm or (
+                    target_prefix is not None and entry_norm.startswith(target_prefix)
+                ):
+                    keys_to_delete.append(key)
+                    continue
+            if norm_q is not None and entry.get("query") == norm_q:
+                keys_to_delete.append(key)
+
+        if not keys_to_delete:
+            return 0
+
+        conn = await self._get_conn()
+        async with self._lock:
+            placeholders = ",".join("?" for _ in keys_to_delete)
+            cursor = await conn.execute(
+                f"DELETE FROM path_cache WHERE cache_key IN ({placeholders});",
+                tuple(keys_to_delete),
+            )
+            await conn.commit()
+            if self._path_cache is not None:
+                for key in keys_to_delete:
+                    self._path_cache.pop(key, None)
+            return cursor.rowcount
+
+    async def _load_url_cache(self) -> dict[str, dict[str, Any]]:
+        if self._url_cache is not None:
+            return self._url_cache
+        conn = await self._get_conn()
+        async with self._lock:
+            if self._url_cache is not None:
+                return self._url_cache
+            async with conn.execute(
+                """
+                SELECT cache_key, site_name, task_context, title, url, domain,
+                       base_domain, snippet, score, notes_json, updated_at
+                FROM verified_url_cache;
+                """
+            ) as cursor:
+                rows = await cursor.fetchall()
+            loaded: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = dict(row)
+                try:
+                    item["notes"] = json.loads(item.pop("notes_json", "[]"))
+                except Exception:
+                    item["notes"] = []
+                loaded[item["cache_key"]] = item
+            self._url_cache = loaded
+            return loaded
+
+    async def get_cached_official_site(
+        self,
+        site_name: str,
+        task_context: str = "",
+        max_age_seconds: int = 7 * 86400,
+    ) -> dict[str, Any] | None:
+        """Return a cached verified official site result if still within TTL."""
+        norm_site = normalize_cache_query(site_name)
+        if not norm_site:
+            return None
+        key = _url_cache_key(norm_site, task_context)
+        cache = await self._load_url_cache()
+        entry = cache.get(key)
+        if entry is None:
+            return None
+
+        try:
+            updated_at = datetime.fromisoformat(entry["updated_at"])
+            if updated_at.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=timezone.utc)
+            expired = (datetime.now(timezone.utc) - updated_at) > timedelta(
+                seconds=max_age_seconds
+            )
+        except Exception:
+            expired = True
+
+        if expired:
+            conn = await self._get_conn()
+            async with self._lock:
+                await conn.execute(
+                    "DELETE FROM verified_url_cache WHERE cache_key = ?;", (key,)
+                )
+                await conn.commit()
+                if self._url_cache is not None:
+                    self._url_cache.pop(key, None)
+            return None
+
+        return dict(entry)
+
+    async def upsert_cached_official_site(
+        self,
+        site_name: str,
+        task_context: str,
+        *,
+        title: str,
+        url: str,
+        domain: str,
+        base_domain: str,
+        snippet: str,
+        score: float,
+        notes: list[str],
+    ) -> None:
+        """Persist a verified official website URL for repeat lookups."""
+        norm_site = normalize_cache_query(site_name)
+        if not norm_site or not url:
+            return
+        norm_ctx = normalize_cache_query(task_context)
+        key = _url_cache_key(norm_site, norm_ctx)
+        now = _utc_now_iso()
+        notes_json = json.dumps(list(notes), ensure_ascii=False)
+        conn = await self._get_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO verified_url_cache (
+                    cache_key, site_name, task_context, title, url, domain,
+                    base_domain, snippet, score, notes_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    title = excluded.title,
+                    url = excluded.url,
+                    domain = excluded.domain,
+                    base_domain = excluded.base_domain,
+                    snippet = excluded.snippet,
+                    score = excluded.score,
+                    notes_json = excluded.notes_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    key,
+                    norm_site,
+                    norm_ctx,
+                    title,
+                    url,
+                    domain,
+                    base_domain,
+                    snippet,
+                    float(score),
+                    notes_json,
+                    now,
+                ),
+            )
+            await conn.commit()
+            if self._url_cache is not None:
+                self._url_cache[key] = {
+                    "cache_key": key,
+                    "site_name": norm_site,
+                    "task_context": norm_ctx,
+                    "title": title,
+                    "url": url,
+                    "domain": domain,
+                    "base_domain": base_domain,
+                    "snippet": snippet,
+                    "score": float(score),
+                    "notes": list(notes),
+                    "updated_at": now,
+                }

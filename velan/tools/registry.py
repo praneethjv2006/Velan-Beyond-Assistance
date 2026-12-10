@@ -109,14 +109,14 @@ def build_tool_bundle(
     semantic_store: SemanticMemoryStore,
 ) -> ToolBundle:
     """Create all tools and stateful managers."""
-    browser_tools, browser_manager = build_browser_tools(settings)
+    browser_tools, browser_manager = build_browser_tools(settings, sqlite_store=sqlite_store)
     messaging_tools, whatsapp_manager = build_messaging_tools(sqlite_store)
     tools_by_name: dict[str, BaseTool] = {}
     tools = [
         *build_apps_web_tools(settings),
         *browser_tools,
         *build_desktop_tools(),
-        *build_files_system_tools(settings),
+        *build_files_system_tools(settings, sqlite_store=sqlite_store),
         *build_memory_tools(sqlite_store, semantic_store),
         *messaging_tools,
         *build_screen_reader_tools(settings),
