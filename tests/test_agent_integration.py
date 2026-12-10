@@ -172,6 +172,107 @@ def test_agent_multistep_checkpoint_and_confirmation(tmp_path: Path, monkeypatch
     asyncio.run(_run())
 
 
+def test_parallel_safe_tool_execution_and_order_preservation(tmp_path: Path, monkeypatch) -> None:
+    import time
+    from velan.tools import desktop_control, files_system
+
+    settings = VelanSettings(
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+        checkpoint_db_path=tmp_path / "data" / "cp_par.db",
+        memory_db_path=tmp_path / "data" / "mem_par.db",
+        fast_path_enabled=False,
+    )
+    settings.ensure_directories()
+
+    events: list[str] = []
+
+    def _slow_sys_info() -> str:
+        events.append("sys_start")
+        time.sleep(0.22)
+        events.append("sys_end")
+        return "CPU 10%, RAM 40%"
+
+    def _slow_list_windows() -> str:
+        events.append("win_start")
+        time.sleep(0.22)
+        events.append("win_end")
+        return "Open windows:\n- Visual Studio Code"
+
+    def _seq_write_file(path: str, content: str, overwrite: bool, s: VelanSettings) -> str:
+        events.append("write_run")
+        return f"Wrote {len(content)} chars"
+
+    monkeypatch.setattr(files_system, "_get_system_info_sync", _slow_sys_info)
+    monkeypatch.setattr(desktop_control, "_list_windows_sync", _slow_list_windows)
+    monkeypatch.setattr(files_system, "_write_text_file_sync", _seq_write_file)
+
+    captured_tool_msgs: list[list[str]] = []
+
+    class _CheckingModel(BaseChatModel):
+        idx: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "checking-par"
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> "_CheckingModel":
+            return self
+
+        def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any) -> ChatResult:
+            if self.idx == 0:
+                self.idx += 1
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(
+                            message=AIMessage(
+                                content="",
+                                tool_calls=[
+                                    {"name": "get_system_info", "args": {}, "id": "p1", "type": "tool_call"},
+                                    {"name": "list_windows", "args": {}, "id": "p2", "type": "tool_call"},
+                                    {
+                                        "name": "write_text_file",
+                                        "args": {"path": str(tmp_path / "out.txt"), "content": "hi", "overwrite": False},
+                                        "id": "p3",
+                                        "type": "tool_call",
+                                    },
+                                ],
+                            )
+                        )
+                    ]
+                )
+            tmsgs = [m.name for m in messages if isinstance(m, ToolMessage)]
+            captured_tool_msgs.append(tmsgs)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="All checks complete."))])
+
+    async def _run() -> None:
+        agent = VelanAgent(
+            settings,
+            SQLiteMemoryStore(settings.memory_db_path),
+            SemanticMemoryStore(settings.chroma_dir, enabled=False),
+            llm=_CheckingModel(),
+        )
+        await agent.initialize()
+        t0 = time.perf_counter()
+        reply, pending = await agent.handle_user_input(
+            "Check system info, list windows, and write a note",
+            thread_id="t-par",
+        )
+        elapsed = time.perf_counter() - t0
+        assert pending is None
+        assert reply == "All checks complete."
+        # Both 0.22s safe tools ran concurrently (<0.36s total tool time instead of >=0.44s sequential)
+        assert elapsed < 0.40, f"Expected parallel speedup, took {elapsed:.2f}s"
+        # Both parallel starts occurred before write_text_file ran
+        assert events.index("write_run") > events.index("sys_end")
+        assert events.index("write_run") > events.index("win_end")
+        assert set(events[:2]) == {"sys_start", "win_start"}
+        assert captured_tool_msgs[-1] == ["get_system_info", "list_windows", "write_text_file"]
+        await agent.close()
+
+    asyncio.run(_run())
+
+
 def test_live_ollama_qwen_tool_calling_and_restart(tmp_path: Path) -> None:
     settings = VelanSettings(
         data_dir=tmp_path / "data",

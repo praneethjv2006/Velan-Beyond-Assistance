@@ -18,6 +18,7 @@ from velan.tools.desktop_control import build_desktop_tools
 from velan.tools.files_system import build_files_system_tools
 from velan.tools.memory_tools import build_memory_tools
 from velan.tools.messaging import WhatsAppSessionManager, build_messaging_tools
+from velan.tools.routine_tools import build_routine_tools
 from velan.tools.screen_reader import build_screen_reader_tools
 
 BROWSER_TOOL_NAMES = {
@@ -53,6 +54,10 @@ _DISK_PATH_RE = re.compile(
     r"\b(desktop|documents|downloads|delete|trash|recycle|move|rename|create folder|make folder|list directory|in folder)\b|[a-z]:[/\\]|\\\\",
     re.IGNORECASE,
 )
+_FILE_QUESTION_RE = re.compile(
+    r"\b(about|summarize|summary|explain|describe|purpose|overview|contents?|what(?:'s| is) inside|tell me about|what does .* do|how does .* work|meaning|read)\b",
+    re.IGNORECASE,
+)
 _FILE_RE = re.compile(
     r"\b(file|files|folder|folders|dir|directory|directories|desktop|documents|downloads|read|write|save|create|make|move|rename|delete|remove|trash|recycle|clean|list)\b",
     re.IGNORECASE,
@@ -83,6 +88,10 @@ _EXPLICIT_SCREEN_VISUAL_RE = re.compile(
 )
 _CLOSE_RE = re.compile(r"\b(close|quit|exit|kill|terminate|stop|shut)\b", re.IGNORECASE)
 _FORGET_RE = re.compile(r"\b(forget|erase|remove|delete)\b", re.IGNORECASE)
+_ROUTINE_RE = re.compile(
+    r"\b(routine|routines|macro|macros|shortcut|shortcuts|save that as|save this as|when i say|teach you)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -102,6 +111,7 @@ def build_tool_bundle(
     """Create all tools and stateful managers."""
     browser_tools, browser_manager = build_browser_tools(settings)
     messaging_tools, whatsapp_manager = build_messaging_tools(sqlite_store)
+    tools_by_name: dict[str, BaseTool] = {}
     tools = [
         *build_apps_web_tools(settings),
         *browser_tools,
@@ -111,6 +121,8 @@ def build_tool_bundle(
         *messaging_tools,
         *build_screen_reader_tools(settings),
     ]
+    tools.extend(build_routine_tools(sqlite_store, settings, lambda: tools_by_name))
+    tools_by_name.update({t.name: t for t in tools})
     return ToolBundle(tools=tools, browser_manager=browser_manager, whatsapp_manager=whatsapp_manager)
 
 
@@ -144,20 +156,32 @@ def select_tools_for_messages(
     combined = " ".join(recent_text_parts)
     allowed = set(active_tool_names)
 
+    file_question_intent = bool(
+        (_FILENAME_RE.search(combined) or re.search(r"\b(file|files)\b", combined, re.IGNORECASE))
+        and _FILE_QUESTION_RE.search(combined)
+    )
     project_find_intent = bool(_PROJECT_FIND_RE.search(combined))
     explicit_screen = bool(_EXPLICIT_SCREEN_VISUAL_RE.search(combined))
+    active_screen_ref = bool(
+        re.search(r"\b(this file|this code|current(?:ly)? open(?:ed)?|opened file|on (?:my )?screen|visible)\b", combined, re.IGNORECASE)
+    )
     screen_intent = (
-        not project_find_intent or explicit_screen
+        (not project_find_intent or explicit_screen)
+        and (not file_question_intent or active_screen_ref or explicit_screen)
     ) and bool(
         _SCREEN_RE.search(combined)
         or _FILENAME_RE.search(combined)
         or (active_tool_names & {"read_screen", "screen_click"})
     )
 
-    if _APPS_WEB_RE.search(combined) and not screen_intent and not project_find_intent:
+    if _APPS_WEB_RE.search(combined) and not screen_intent and not project_find_intent and not file_question_intent:
         allowed.update({"open_application", "open_website", "search_google", "search_youtube"})
     if project_find_intent:
         allowed.update({"find_path", "open_local_path", "list_directory"})
+    if file_question_intent:
+        allowed.update({"read_text_file", "find_path"})
+        if re.search(r"\bopen\b", combined, re.IGNORECASE):
+            allowed.add("open_local_path")
     if _BROWSER_RE.search(combined) or bool(active_tool_names & BROWSER_TOOL_NAMES):
         allowed.update(BROWSER_TOOL_NAMES)
     elif _ONLINE_SEARCH_RE.search(combined):
@@ -167,7 +191,7 @@ def select_tools_for_messages(
         allowed.add("get_system_info")
     if _MEMORY_RE.search(combined):
         allowed.update({"remember_fact", "recall_facts"})
-    if _FILE_RE.search(combined) and (not screen_intent or _DISK_PATH_RE.search(combined)):
+    if _FILE_RE.search(combined) and ((not screen_intent and not file_question_intent) or _DISK_PATH_RE.search(combined)):
         allowed.update(
             {
                 "find_path",
@@ -201,6 +225,10 @@ def select_tools_for_messages(
         allowed.update({"close_application", "window_control"})
     if _FORGET_RE.search(combined):
         allowed.add("forget_fact")
+    if _ROUTINE_RE.search(combined):
+        allowed.update({"save_routine", "list_routines"})
+        if _FORGET_RE.search(combined):
+            allowed.add("delete_routine")
 
     if not allowed:
         return []

@@ -41,6 +41,7 @@ TOOL_PERMISSION_TIERS: dict[str, PermissionLevel] = {
     "list_windows": PermissionLevel.SAFE,
     "get_mouse_position": PermissionLevel.SAFE,
     "recall_facts": PermissionLevel.SAFE,
+    "list_routines": PermissionLevel.SAFE,
     "open_website": PermissionLevel.SAFE,
     "search_google": PermissionLevel.SAFE,
     "search_youtube": PermissionLevel.SAFE,
@@ -66,10 +67,12 @@ TOOL_PERMISSION_TIERS: dict[str, PermissionLevel] = {
     "write_text_file": PermissionLevel.MODERATE,
     "move_or_rename_path": PermissionLevel.MODERATE,
     "remember_fact": PermissionLevel.MODERATE,
+    "save_routine": PermissionLevel.MODERATE,
     # Destructive / high-impact tools (require explicit user confirmation)
     "close_application": PermissionLevel.DESTRUCTIVE,
     "delete_to_recycle_bin": PermissionLevel.DESTRUCTIVE,
     "forget_fact": PermissionLevel.DESTRUCTIVE,
+    "delete_routine": PermissionLevel.DESTRUCTIVE,
 }
 
 DANGEROUS_HOTKEYS: set[tuple[str, ...]] = {
@@ -296,6 +299,15 @@ def evaluate_tool_call(
             requires_confirmation=settings.require_confirmation_for_destructive,
             reason="Removing stored long-term memory.",
             confirmation_prompt=f"Are you sure you want me to forget '{key}'?",
+        )
+
+    if tool_name == "delete_routine":
+        trig = str(args.get("trigger", ""))
+        return SafetyDecision(
+            level=PermissionLevel.DESTRUCTIVE,
+            requires_confirmation=settings.require_confirmation_for_destructive,
+            reason="Deleting a saved user routine.",
+            confirmation_prompt=f"Are you sure you want me to delete the routine '{trig}'?",
         )
 
     if base_tier == PermissionLevel.DESTRUCTIVE:

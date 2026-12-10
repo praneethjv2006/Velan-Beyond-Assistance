@@ -173,3 +173,87 @@ def test_find_and_open_project_folder_in_new_vscode_window(tmp_path: Path, monke
     assert "new VS Code window" in out
     assert str(projects_dir.resolve()) in out
     assert launched == [[r"C:\VSCode\Code.exe", "-n", str(projects_dir.resolve())]]
+
+
+def test_read_file_smart_resolution_current_editor_and_summary_routing(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from langchain_core.messages import HumanMessage
+    from velan.tools import files_system
+    from velan.tools.registry import select_tools_for_messages
+
+    proj = tmp_path / "DemoProj"
+    sub = proj / "src"
+    sub.mkdir(parents=True)
+    mod_file = sub / "hello_mod.py"
+    lines = [
+        '"""Demo module that computes Fibonacci numbers and greets users."""',
+        "from __future__ import annotations",
+        "",
+        "def helper_one(x: int) -> int:",
+        "    return x + 1",
+    ]
+    for i in range(45):
+        lines.append(f"# filler comment line {i} explaining internal logic in detail")
+    lines.append("def summarize_target(name: str) -> str:")
+    lines.append('    return f"Hello, {name}"')
+    for i in range(25):
+        lines.append(f"# trailing comment line {i}")
+    lines.append("LAST_CONSTANT = 42")
+    mod_file.write_text("\n".join(lines), encoding="utf-8")
+
+    monkeypatch.setattr(files_system, "_get_search_roots", lambda _s: [tmp_path])
+    monkeypatch.setattr(files_system, "_resolve_vscode_executable", lambda: r"C:\VSCode\Code.exe")
+    opened_cmds: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: opened_cmds.append(list(cmd)) or object())
+
+    tools = _tool_map(tmp_path)
+
+    # 1) Bare filename search + large-file smart summary slice + optional open in VS Code (-r)
+    res = asyncio.run(
+        tools["read_text_file"].ainvoke(
+            {"path": "hello_mod.py", "max_chars": 650, "open_in_app": "vscode"}
+        )
+    )
+    assert f"File: {mod_file.resolve()}" in res
+    assert "(opened in VS Code)" in res
+    assert "Fibonacci" in res
+    assert "def summarize_target" in res
+    assert "LAST_CONSTANT = 42" in res
+    assert opened_cmds == [[r"C:\VSCode\Code.exe", "-r", str(mod_file.resolve())]]
+
+    # 2) 'current' resolves from active VS Code window title
+    monkeypatch.setattr(files_system, "_active_editor_filename_hint", lambda: ("hello_mod.py", "DemoProj"))
+    res_cur = asyncio.run(tools["read_text_file"].ainvoke({"path": "current", "max_chars": 520}))
+    assert f"File: {mod_file.resolve()}" in res_cur
+    assert "Fibonacci" in res_cur
+
+    # 3) Tool routing for file summary questions stays lightweight and includes read_text_file
+    all_tools = list(tools.values())
+    q1 = {
+        t.name
+        for t in select_tools_for_messages(
+            [HumanMessage(content="What is fast_path.py about?")],
+            all_tools,
+        )
+    }
+    assert {"read_text_file", "find_path"} <= q1
+    assert "delete_to_recycle_bin" not in q1
+    assert "open_application" not in q1
+
+    q2 = {
+        t.name
+        for t in select_tools_for_messages(
+            [HumanMessage(content="Open config.py and summarize it")],
+            all_tools,
+        )
+    }
+    assert {"read_text_file", "find_path", "open_local_path"} <= q2
+
+    q3 = {
+        t.name
+        for t in select_tools_for_messages(
+            [HumanMessage(content="What is this currently opened file about?")],
+            all_tools,
+        )
+    }
+    assert {"read_text_file", "read_screen"} <= q3

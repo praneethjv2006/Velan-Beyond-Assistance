@@ -6,7 +6,8 @@ Velan is a local, privacy-focused Windows AI assistant. It listens to your voice
 
 ## Models Used
 
-- **LLM:** `qwen3.5:4b-q4_K_M` via local **Ollama** (handles reasoning, tool calling, and answers).
+- **LLM (with Built-In Vision):** `qwen3.5:4b-q4_K_M` via local **Ollama** (handles reasoning, tool calling, answers, and on-demand visual screen analysis via its built-in CLIP vision).
+- **Screen OCR:** **Windows WinRT Media OCR** (`winrt-Windows.Media.Ocr`, ~120–150 ms CPU) with **RapidOCR ONNX** (`rapidocr-onnxruntime`) fallback.
 - **Speech-to-Text (STT):** **Moonshine v2 Base Quantized** (`sherpa-onnx-moonshine-base-en-quantized-2026-02-27`, fast primary ONNX model) + **`whisper.cpp`** (`ggml-base.en.bin` via warm `whisper-server.exe` / `whisper-cli.exe` fallback).
 - **Voice Activity Detection (VAD):** **Silero VAD** (`silero_vad.onnx`) to detect real speech vs. background noise.
 - **Speaker Verification:** **3D-Speaker CAM++** (`3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`) to allow only the enrolled owner's voice.
@@ -18,8 +19,8 @@ Velan is a local, privacy-focused Windows AI assistant. It listens to your voice
 
 - **Core & Agent:** Python 3.12, LangGraph (`StateGraph` + `AsyncSqliteSaver`), LangChain Ollama, Pydantic Settings.
 - **Audio & Voice:** `sounddevice`, `soundfile`, `sherpa-onnx`, `piper-tts`, `whisper.cpp`, `numpy`.
-- **Memory & Storage:** SQLite (WAL mode for conversation checkpoints & remembered facts), optional ChromaDB (`VELAN_ENABLE_SEMANTIC_MEMORY=true`).
-- **Windows Automation:** `PyAutoGUI`, `PyGetWindow`, `pycaw` (volume), `psutil`, `Send2Trash` (safe delete), `uiautomation` (WhatsApp Desktop UI).
+- **Memory & Storage:** SQLite (WAL mode for conversation checkpoints, remembered facts, and saved multi-step routines), optional ChromaDB (`VELAN_ENABLE_SEMANTIC_MEMORY=true`).
+- **Windows Automation & Screen:** `PyAutoGUI`, `PyGetWindow`, `pycaw` (volume), `psutil`, `Send2Trash` (safe delete), `uiautomation` (WhatsApp Desktop & UI tree), `mss` + `Pillow` + WinRT OCR (screen capture & click-by-ID).
 - **Web & Search:** Playwright (Chrome/Edge), Google AI Mode (`udm=50`), `httpx`, `ddgs`.
 - **CLI & Tests:** `rich`, `pytest`.
 
@@ -28,14 +29,16 @@ Velan is a local, privacy-focused Windows AI assistant. It listens to your voice
 ## Key Features
 
 - **Owner-Only Voice Gate:** Ignores background voices and only responds when your enrolled voiceprint matches.
-- **Real-Time Voice Control:** While Velan is running a task, say `pause` / `wait` to pause, `continue` / `resume` to continue, or `stop` / `cancel` to abort immediately.
-- **Live Speech Injection:** If you speak new instructions while Velan is already working, it adds them directly to the current run instead of waiting until the end.
+- **Real-Time Barge-In & Voice Control:** Mic stays active while Velan speaks answers — say `pause` / `wait` to halt speech immediately, `continue` / `resume` to continue, or `stop` / `cancel` to abort. Speaking a correction mid-answer (like `"wait, wrong movie, correct movie is ..."`) cuts off stale audio and re-runs the LLM with your new input + existing context.
+- **Screen Reader & Click-by-ID (`read_screen`, `screen_click`):** Reads your active window (VS Code currently opened file, tabs, expanded/collapsed folders, icons, errors, or YouTube video titles) and clicks/opens visible items directly without spawning duplicate windows.
+- **Project/Folder Finder & File Summarizer (`find_path`, `open_local_path`, `read_text_file`):** Searches local drives for project/folder names (e.g., `"Open Projects folder in a new VS Code window"`), opens files, and reads/summarizes named files or `"current"` open editor files in plain English.
+- **User-Trained Multi-Step Fast Path (`save_routine`, `list_routines`, `delete_routine`):** Run any multi-step task once and say `"save that as study mode"` (or teach directly with `"when I say ..."`). Saying `"study mode"` or `"start study mode"` later replays all validated steps in < 1 second with **zero LLM calls** (use `/routines` in text mode to inspect).
 - **WhatsApp Top-2 Matching:** When sending a WhatsApp message, if a contact name is ambiguous, Velan reads out the top 1–2 matches and lets you pick `"first"`, `"second"`, or the contact name before confirming send.
 - **Google AI Mode + Backup Search:** Uses Google AI Mode (including follow-ups) for live questions, with automatic parallel fallback to regular web search and page extraction if blocked or unavailable.
 - **4-Level Safety Policy (`velan/tools/safety.py`):**
-  - **SAFE:** Read-only checks (system info, files, volume, windows, web search).
-  - **MODERATE:** Auto-approved reversible actions (opening apps, setting volume, saving facts).
-  - **DESTRUCTIVE:** Pauses with LangGraph `interrupt()` and asks `"yes"` / `"no"` (closing apps/windows, deleting to Recycle Bin, overwriting files, dangerous hotkeys, forgetting facts).
+  - **SAFE:** Read-only checks (system info, files, `find_path`, `read_screen`, `list_routines`, volume, windows, web search).
+  - **MODERATE:** Auto-approved reversible actions (opening apps/paths, `screen_click`, setting volume, saving facts/routines — with confirmation escalation on risky clicks like `"Pay Now"`).
+  - **DESTRUCTIVE:** Pauses with LangGraph `interrupt()` and asks `"yes"` / `"no"` (closing apps/windows, deleting to Recycle Bin, overwriting files, dangerous hotkeys, forgetting facts, deleting routines).
   - **BLOCKED:** Never touches critical Windows/Ollama processes or system folders (`C:\Windows`, `C:\Program Files`, etc.).
 
 ---
@@ -77,7 +80,7 @@ Run all commands from `D:\Velan`:
   .\run_velan.ps1 -Text
   # same as: .\run_velan.ps1 -Mode text
   ```
-  *Lets you type commands in the terminal — great for quick testing.*
+  *Lets you type commands in the terminal — includes `/facts`, `/routines`, `/history`, and `/exit` commands.*
 
 - **Hands-Free Without Wake Word:**
   ```powershell
@@ -122,10 +125,14 @@ Run all commands from `D:\Velan`:
   - **Moonshine v2 + Warm Whisper Fallback:** Moonshine v2 quantized ONNX transcribes locally with 4 threads; if falling back to `whisper.cpp`, a persistent `whisper-server.exe` stays loaded in RAM with greedy decoding (`-bo 1 -bs 1`, `8` threads).
   - **Fast Speaker Gate:** CAM++ ONNX checks speaker similarity on CPU in ~30–75 ms before invoking the LLM.
 
-- **LLM Speed & Tool Scoping (`registry.py`, `fast_path.py`, `graph.py`):**
-  - **Zero-LLM Fast Path:** Common commands (time, volume, media keys, opening known apps/sites, quick YouTube/Google searches) run directly in milliseconds without calling Ollama.
-  - **Smart Tool Binding:** Casual chat binds `0` tools; focused tasks (like web search or files) bind only the few matching tools (e.g., `4` tools for online search instead of all tools), cutting CPU prompt-prefill time.
+- **LLM Speed, Routines & Tool Scoping (`registry.py`, `fast_path.py`, `graph.py`):**
+  - **Zero-LLM Fast Path + Custom Routines:** Common commands (time, volume, media keys, opening apps/sites/visible screen files/folders) and your saved SQLite multi-step routines (`"save that as study mode"`) execute directly with zero Ollama calls.
+  - **Smart Tool Binding & History Trimming:** Casual chat binds `0` tools; focused tasks bind only matching domain tools, and `select_recent_window` compacts long `ToolMessage` outputs from prior turns so CPU prefill stays fast.
   - **KV-Cache & Streaming:** Keeps a stable system prompt prefix, disables slow reasoning mode (`num_ctx=3072`, `num_predict=160`, `num_thread=8`), pre-warms Ollama in parallel during startup, and streams finished sentences into Piper TTS while the LLM is still generating.
+
+- **Screen Capture & OCR (`screen_reader.py`, `files_system.py`):**
+  - **WinRT OCR + Parallel UIA (~150–300 ms):** Replaced ~5 s RapidOCR default with in-process Windows Media OCR + parallel UIA DFS, column-gap splitting, Per-Monitor DPI awareness, and `ImageGrab`/`PrintWindow` fallbacks.
+  - **Clean Layout & Large-File Outline Slicing:** Filters gutter line numbers and caption buttons so VS Code files/tabs/folders fit cleanly, and `read_text_file` keeps intro + middle `def`/`class` outline + file tail for fast summarization.
 
 - **Google AI Mode & Web Search (`browser_agent.py`, `web_verifier.py`):**
   - **Lightweight Polling:** Uses a tiny `_PROBE_AI_MODE_JS` check every `0.15 s` (up to `6.0 s`) while AI Mode streams instead of serializing the whole DOM on every tick, and extracts cleanly once stabilized.
@@ -164,8 +171,8 @@ D:\Velan\
 │   ├── voice\                     # Voice enrollment & CAM++ speaker verifier
 │   ├── stt\                       # Moonshine v2 ONNX + whisper.cpp server/CLI
 │   ├── tts\                       # Streaming Piper TTS playback
-│   ├── memory\                    # SQLite fact memory + optional ChromaDB
-│   ├── tools\                     # Safety policy, apps, desktop, WhatsApp, web & AI Mode
+│   ├── memory\                    # SQLite facts, routines & optional ChromaDB
+│   ├── tools\                     # Safety policy, apps, desktop, screen reader, routines, WhatsApp, web & AI Mode
 │   └── agent\                     # LangGraph agent, fast-path, prompts, execution control
 ├── tests\                         # Pytest unit & integration tests
 ├── piper\voices\                  # Piper voice models (.onnx + .json)

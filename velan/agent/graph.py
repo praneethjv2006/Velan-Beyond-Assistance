@@ -42,6 +42,33 @@ from velan.tools.screen_reader import get_cached_screen_element
 logger = logging.getLogger(__name__)
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?:\s+|$)|\n+")
+_PARALLEL_SAFE_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_system_info",
+        "get_volume",
+        "list_windows",
+        "get_mouse_position",
+        "list_directory",
+        "read_text_file",
+        "find_path",
+        "recall_facts",
+        "list_routines",
+        "web_find_official_site",
+        "read_screen",
+        "set_volume",
+        "open_website",
+        "search_google",
+        "search_youtube",
+    }
+)
+
+
+def _is_parallel_safe_call(tool_name: str, args: dict[str, Any]) -> bool:
+    if tool_name not in _PARALLEL_SAFE_TOOLS:
+        return False
+    if tool_name == "read_text_file" and str(args.get("open_in_app", "none")).lower() != "none":
+        return False
+    return True
 
 
 def select_recent_window(messages: list[AnyMessage], max_messages: int) -> list[AnyMessage]:
@@ -121,8 +148,9 @@ class VelanAgent:
             keep_alive=settings.ollama_keep_alive,
             reasoning=settings.ollama_reasoning,
         )
-        self.llm_with_tools = self.llm.bind_tools(self.tools)
         self._bound_cache: dict[frozenset[str], Any] = {}
+        self._current_turn_steps: dict[str, list[dict[str, Any]]] = {}
+        self._last_successful_steps: dict[str, list[dict[str, Any]]] = {}
 
         self._exit_stack: Optional[AsyncExitStack] = None
         self._checkpointer: Optional[AsyncSqliteSaver] = None
@@ -142,9 +170,11 @@ class VelanAgent:
         self._graph = self._build_graph().compile(checkpointer=self._checkpointer)
 
     async def warmup(self) -> None:
-        """Pre-load the Ollama model in RAM with exact runtime options so first turn is <0.3s TTFT."""
+        """Pre-load the Ollama model + static system prompt KV-cache prefix so first turn has minimal TTFT."""
         try:
-            await self.llm.ainvoke([HumanMessage(content="Reply with OK.")])
+            facts = await self.sqlite_store.search_facts("", limit=10) if self.sqlite_store._conn is not None else []
+            sys_prompt = build_system_prompt(facts=facts, semantic_snippets=None)
+            await self.llm.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content="OK")])
         except Exception as exc:
             logger.debug("Ollama warmup skipped/failed: %s", exc)
 
@@ -204,48 +234,55 @@ class VelanAgent:
                             await checkpoint_if_active()
                             acc = chunk if acc is None else acc + chunk
                     else:
-                        while True:
-                            await checkpoint_if_active()
-                            if ctrl.has_injected_messages():
-                                steered = True
-                                break
-                            chunk_task = asyncio.create_task(anext(stream_iter))
-                            steer_task = asyncio.create_task(ctrl.wait_for_steer())
-                            try:
-                                done, pending = await asyncio.wait(
-                                    {chunk_task, steer_task},
-                                    return_when=asyncio.FIRST_COMPLETED,
-                                )
-                                for p in pending:
-                                    p.cancel()
-                                    try:
-                                        await p
-                                    except (asyncio.CancelledError, StopAsyncIteration):
-                                        pass
-                            except BaseException:
-                                for t in (chunk_task, steer_task):
-                                    if not t.done():
-                                        t.cancel()
+                        steer_task: Optional[asyncio.Task[Any]] = asyncio.create_task(ctrl.wait_for_steer())
+                        try:
+                            while True:
+                                await checkpoint_if_active()
+                                if ctrl.has_injected_messages():
+                                    steered = True
+                                    break
+                                chunk_task = asyncio.create_task(anext(stream_iter))
+                                try:
+                                    done, _ = await asyncio.wait(
+                                        {chunk_task, steer_task},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                except BaseException:
+                                    if not chunk_task.done():
+                                        chunk_task.cancel()
                                         try:
-                                            await t
+                                            await chunk_task
                                         except BaseException:
                                             pass
-                                raise
+                                    raise
 
-                            if steer_task in done or ctrl.has_injected_messages():
-                                if chunk_task in done and not chunk_task.cancelled():
-                                    try:
-                                        _ = chunk_task.result()
-                                    except StopAsyncIteration:
-                                        pass
-                                steered = True
-                                break
+                                if steer_task in done or ctrl.has_injected_messages():
+                                    if not chunk_task.done():
+                                        chunk_task.cancel()
+                                        try:
+                                            await chunk_task
+                                        except BaseException:
+                                            pass
+                                    else:
+                                        try:
+                                            _ = chunk_task.result()
+                                        except StopAsyncIteration:
+                                            pass
+                                    steered = True
+                                    break
 
-                            try:
-                                chunk = chunk_task.result()
-                            except StopAsyncIteration:
-                                break
-                            acc = chunk if acc is None else acc + chunk
+                                try:
+                                    chunk = chunk_task.result()
+                                except StopAsyncIteration:
+                                    break
+                                acc = chunk if acc is None else acc + chunk
+                        finally:
+                            if steer_task is not None and not steer_task.done():
+                                steer_task.cancel()
+                                try:
+                                    await steer_task
+                                except BaseException:
+                                    pass
                 finally:
                     aclose = getattr(stream_iter, "aclose", None)
                     if aclose is not None:
@@ -282,12 +319,14 @@ class VelanAgent:
                     latest_user_text = msg.content
                     break
 
-            facts = await sqlite_store.search_facts("", limit=10)
-            sem_hits = (
-                await semantic_store.query_memory(latest_user_text, n_results=3)
-                if latest_user_text and semantic_store.is_available
-                else []
-            )
+            if latest_user_text and semantic_store.is_available:
+                facts, sem_hits = await asyncio.gather(
+                    sqlite_store.search_facts("", limit=10),
+                    semantic_store.query_memory(latest_user_text, n_results=3),
+                )
+            else:
+                facts = await sqlite_store.search_facts("", limit=10)
+                sem_hits = []
             sys_prompt = build_system_prompt(facts=facts, semantic_snippets=sem_hits)
             tid = str((config.get("configurable") or {}).get("thread_id", ""))
             response, injected_humans = await _run_llm_with_live_steer(sys_prompt, list(window), tid)
@@ -351,66 +390,102 @@ class VelanAgent:
 
             ctrl = get_current_controller()
             tid = str((config.get("configurable") or {}).get("thread_id", ""))
-            outputs: list[AnyMessage] = []
-            steered_mid_batch = False
-            for tc, decision in decisions:
-                await checkpoint_if_active()
+            total_calls = len(decisions)
+            results_by_idx: list[Optional[ToolMessage]] = [None] * total_calls
+            runnable_indices: list[int] = []
+
+            for idx, (tc, decision) in enumerate(decisions):
+                t_name = tc["name"]
+                t_id = tc["id"]
+                if decision.level == PermissionLevel.BLOCKED:
+                    results_by_idx[idx] = ToolMessage(
+                        content=f"Blocked: {decision.reason}",
+                        tool_call_id=t_id,
+                        name=t_name,
+                    )
+                elif decision.requires_confirmation and not confirmed:
+                    results_by_idx[idx] = ToolMessage(
+                        content="Action cancelled by the user.",
+                        tool_call_id=t_id,
+                        name=t_name,
+                    )
+                elif tool_map.get(t_name) is None:
+                    results_by_idx[idx] = ToolMessage(
+                        content=f"Unknown tool '{t_name}'.",
+                        tool_call_id=t_id,
+                        name=t_name,
+                    )
+                else:
+                    runnable_indices.append(idx)
+
+            # Group consecutive non-conflicting parallel-safe tools into concurrent batches
+            chunks: list[tuple[bool, list[int]]] = []
+            for idx in runnable_indices:
+                tc, _ = decisions[idx]
+                t_name = tc["name"]
+                t_args = tc.get("args") or {}
+                can_par = _is_parallel_safe_call(t_name, t_args)
+                if chunks and chunks[-1][0] and can_par:
+                    prev_names = {decisions[i][0]["name"] for i in chunks[-1][1]}
+                    if not (
+                        (t_name == "set_volume" and "get_volume" in prev_names)
+                        or (t_name == "get_volume" and "set_volume" in prev_names)
+                    ):
+                        chunks[-1][1].append(idx)
+                        continue
+                chunks.append((can_par, [idx]))
+
+            recorded_steps: dict[int, dict[str, Any]] = {}
+
+            async def _execute_one(idx: int) -> None:
+                tc, decision = decisions[idx]
                 t_name = tc["name"]
                 t_id = tc["id"]
                 t_args = tc.get("args") or {}
-
-                if steered_mid_batch:
-                    outputs.append(
-                        ToolMessage(
-                            content="Skipped remaining tool call due to new user message.",
-                            tool_call_id=t_id,
-                            name=t_name,
-                        )
-                    )
-                    continue
-
-                if decision.level == PermissionLevel.BLOCKED:
-                    outputs.append(
-                        ToolMessage(
-                            content=f"Blocked: {decision.reason}",
-                            tool_call_id=t_id,
-                            name=t_name,
-                        )
-                    )
-                    continue
-
-                if decision.requires_confirmation and not confirmed:
-                    outputs.append(
-                        ToolMessage(
-                            content="Action cancelled by the user.",
-                            tool_call_id=t_id,
-                            name=t_name,
-                        )
-                    )
-                    continue
-
-                tool_obj = tool_map.get(t_name)
-                if tool_obj is None:
-                    outputs.append(
-                        ToolMessage(
-                            content=f"Unknown tool '{t_name}'.",
-                            tool_call_id=t_id,
-                            name=t_name,
-                        )
-                    )
-                    continue
-
+                tool_obj = tool_map[t_name]
                 try:
                     result = await tool_obj.ainvoke(t_args)
                     content = str(result)
+                    if (
+                        tid
+                        and t_name not in {"save_routine", "list_routines", "delete_routine"}
+                        and not decision.requires_confirmation
+                        and not content.startswith(("Blocked:", "Could not ", "Tool '", "Failed "))
+                    ):
+                        recorded_steps[idx] = {"tool": t_name, "args": dict(t_args)}
                 except (OperationStoppedError, asyncio.CancelledError):
                     raise
                 except Exception as exc:
                     content = f"Tool '{t_name}' failed: {exc}"
+                results_by_idx[idx] = ToolMessage(content=content, tool_call_id=t_id, name=t_name)
 
-                outputs.append(ToolMessage(content=content, tool_call_id=t_id, name=t_name))
+            steered_mid_batch = False
+            for can_par, chunk in chunks:
+                await checkpoint_if_active()
+                if steered_mid_batch or (ctrl is not None and ctrl.has_injected_messages()):
+                    steered_mid_batch = True
+                    for idx in chunk:
+                        tc, _ = decisions[idx]
+                        results_by_idx[idx] = ToolMessage(
+                            content="Skipped remaining tool call due to new user message.",
+                            tool_call_id=tc["id"],
+                            name=tc["name"],
+                        )
+                    continue
+
+                if can_par and len(chunk) > 1:
+                    await asyncio.gather(*(_execute_one(idx) for idx in chunk))
+                else:
+                    await _execute_one(chunk[0])
+
                 if ctrl is not None and ctrl.has_injected_messages():
                     steered_mid_batch = True
+
+            if tid and recorded_steps:
+                for idx in sorted(recorded_steps):
+                    self._current_turn_steps.setdefault(tid, []).append(recorded_steps[idx])
+
+            outputs: list[AnyMessage] = [msg for msg in results_by_idx if msg is not None]
 
             await checkpoint_if_active()
             if ctrl is not None and ctrl.has_injected_messages():
@@ -482,21 +557,32 @@ class VelanAgent:
         if wa_reply is not None:
             return wa_reply, None
 
-        fast_reply = await try_fast_path(text, self.tool_map, self.settings)
+        fast_reply = await try_fast_path(
+            text,
+            self.tool_map,
+            self.settings,
+            sqlite_store=self.sqlite_store,
+            last_turn_steps=self._last_successful_steps.get(tid),
+        )
         if fast_reply is not None:
             await self.sqlite_store.log_turn(tid, "user", text)
             await self.sqlite_store.log_turn(tid, "assistant", fast_reply)
             return fast_reply, None
 
+        self._current_turn_steps[tid] = []
         config = {"configurable": {"thread_id": tid}, "recursion_limit": 36}
-        await self.sqlite_store.log_turn(tid, "user", text)
-
-        result = await self._graph.ainvoke(
-            {"messages": [HumanMessage(content=text)]},
-            config=config,
-        )
+        user_log_task = asyncio.create_task(self.sqlite_store.log_turn(tid, "user", text))
+        try:
+            result = await self._graph.ainvoke(
+                {"messages": [HumanMessage(content=text)]},
+                config=config,
+            )
+        finally:
+            await user_log_task
         reply, pending = self._extract_reply(result)
         if pending is None:
+            if self._current_turn_steps.get(tid):
+                self._last_successful_steps[tid] = list(self._current_turn_steps[tid])
             await self.sqlite_store.log_turn(tid, "assistant", reply)
         return reply, pending
 
@@ -524,7 +610,13 @@ class VelanAgent:
                 sentinel_sent = True
                 return wa_reply, None, True
 
-            fast_reply = await try_fast_path(text, self.tool_map, self.settings)
+            fast_reply = await try_fast_path(
+                text,
+                self.tool_map,
+                self.settings,
+                sqlite_store=self.sqlite_store,
+                last_turn_steps=self._last_successful_steps.get(tid),
+            )
             if fast_reply is not None:
                 await checkpoint_if_active()
                 await self.sqlite_store.log_turn(tid, "user", text)
@@ -534,8 +626,9 @@ class VelanAgent:
                 sentinel_sent = True
                 return fast_reply, None, True
 
+            self._current_turn_steps[tid] = []
             config = {"configurable": {"thread_id": tid}, "recursion_limit": 36}
-            await self.sqlite_store.log_turn(tid, "user", text)
+            user_log_task = asyncio.create_task(self.sqlite_store.log_turn(tid, "user", text))
 
             ctrl = get_current_controller()
             seen_gen = ctrl.steer_generation if ctrl is not None else 0
@@ -587,6 +680,7 @@ class VelanAgent:
                             buffer = parts[-1]
 
                 await checkpoint_if_active()
+                await user_log_task
                 reply, pending = self._extract_reply(last_values)
                 if pending is None and ctrl is not None and ctrl.has_injected_messages():
                     extra_texts = ctrl.drain_injected_messages()
@@ -597,6 +691,8 @@ class VelanAgent:
                     continue
 
                 if pending is None:
+                    if self._current_turn_steps.get(tid):
+                        self._last_successful_steps[tid] = list(self._current_turn_steps[tid])
                     leftover = buffer.strip()
                     if leftover:
                         await sentence_queue.put(leftover)

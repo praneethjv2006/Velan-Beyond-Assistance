@@ -90,16 +90,180 @@ def _list_directory_sync(path: str, max_items: int) -> str:
     return header + ("\n" + "\n".join(lines) if lines else "\n(empty)") + extra
 
 
-def _read_text_file_sync(path: str, max_chars: int) -> str:
-    target = resolve_user_path(path)
-    if not target.exists() or not target.is_file():
-        return f"File '{target}' does not exist."
+def _active_editor_filename_hint() -> tuple[str, str]:
+    """Return (filename_hint, workspace_hint) from the current foreground editor window title."""
+    title = ""
+    try:
+        import win32gui
+
+        hwnd = win32gui.GetForegroundWindow()
+        if hwnd:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+    except Exception:
+        title = ""
+
+    if not title:
+        try:
+            import pygetwindow as gw
+
+            win = gw.getActiveWindow()
+            title = (win.title or "").strip() if win else ""
+        except Exception:
+            title = ""
+
+    if not title:
+        return "", ""
+
+    lower = title.lower()
+    if "visual studio code" in lower or lower.endswith(" - code"):
+        parts = [p.strip() for p in title.split(" - ") if p.strip()]
+        fname = parts[0].lstrip("●•* ").strip() if parts else ""
+        ws = parts[1] if len(parts) >= 3 else ""
+        return fname, ws
+    if " - notepad" in lower:
+        fname = title.rsplit(" - ", 1)[0].lstrip("*● ").strip()
+        return fname, ""
+    return "", ""
+
+
+def _summarize_large_file_text(text: str, max_chars: int, is_markdown: bool = False) -> str:
+    """Keep top intro/imports, middle structural headings (def/class or markdown #), and tail within max_chars."""
+    if len(text) <= max_chars:
+        return text
+
+    head_budget = int(max_chars * 0.50)
+    outline_budget = int(max_chars * 0.28)
+    tail_budget = max(0, max_chars - head_budget - outline_budget)
+
+    head = text[:head_budget].rstrip()
+    tail = text[-tail_budget:].lstrip() if tail_budget > 0 else ""
+
+    middle = text[head_budget : max(head_budget, len(text) - tail_budget)]
+    outline_lines: list[str] = []
+    used = 0
+    for ln in middle.splitlines():
+        s = ln.strip()
+        is_def = s.startswith(("def ", "async def ", "class ", "export ", "function "))
+        is_md_heading = is_markdown and s.startswith(("# ", "## ", "### "))
+        if is_def or is_md_heading:
+            if used + len(s) + 1 > outline_budget:
+                break
+            outline_lines.append(s[:90])
+            used += len(s) + 1
+
+    parts = [head]
+    if outline_lines:
+        parts.append("... [key definitions/headings in middle] ...\n" + "\n".join(outline_lines))
+    else:
+        parts.append(f"... [omitted {len(text) - head_budget - tail_budget} chars] ...")
+    if tail:
+        parts.append("... [end of file] ...\n" + tail)
+    return "\n".join(parts)
+
+
+def _launch_file_in_app(target: Path, app: str) -> str:
+    """Open an already-resolved file path in VS Code (-r), Notepad, or OS default."""
+    if app == "vscode":
+        exe = _resolve_vscode_executable()
+        if exe:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if exe.lower().endswith(".cmd") else 0
+            subprocess.Popen([exe, "-r", str(target)], shell=False, creationflags=creationflags)
+            return " (opened in VS Code)"
+        return ""
+    if app == "notepad":
+        subprocess.Popen(["notepad.exe", str(target)], shell=False)
+        return " (opened in Notepad)"
+    if app == "default":
+        os.startfile(str(target))  # type: ignore[attr-defined]
+        return " (opened)"
+    return ""
+
+
+def _read_text_file_sync(
+    path: str,
+    max_chars: int = 3200,
+    settings: VelanSettings | None = None,
+    open_in_app: Literal["none", "vscode", "default", "notepad"] = "none",
+) -> str:
+    sync_checkpoint_if_active()
+    raw = (path or "").strip()
+    is_current_alias = raw.lower() in {
+        "",
+        "current",
+        "this file",
+        "current file",
+        "opened file",
+        "active file",
+        "currently opened file",
+    }
+
+    target: Path | None = None
+    direct_match = False
+
+    if is_current_alias:
+        fname, ws = _active_editor_filename_hint()
+        if not fname:
+            return "Could not detect the currently opened file from the active window. Please say the filename."
+        raw = fname
+        if ws and settings is not None:
+            ws_matches = find_matching_paths_sync(ws, settings, kind="folder", max_results=2, time_budget_s=0.6)
+            if ws_matches:
+                in_ws = find_matching_paths_sync(
+                    fname,
+                    settings,
+                    kind="file",
+                    max_results=3,
+                    time_budget_s=0.8,
+                    search_roots=[ws_matches[0]],
+                )
+                if in_ws:
+                    target = in_ws[0]
+
+    if target is None:
+        candidate = resolve_user_path(raw)
+        if candidate.exists() and candidate.is_file():
+            target = candidate
+            direct_match = True
+        elif settings is not None:
+            rel = (settings.project_root / raw).resolve()
+            if rel.exists() and rel.is_file():
+                target = rel
+                direct_match = True
+            else:
+                found = find_matching_paths_sync(raw, settings, kind="file", max_results=3, time_budget_s=1.2)
+                if found:
+                    target = found[0]
+
+    if target is None or not target.exists() or not target.is_file():
+        return f"File '{raw or path}' was not found on your computer."
+
+    if settings is not None and is_protected_path(target, settings):
+        return f"Blocked: cannot read protected system path '{target}'."
+
     if target.stat().st_size > 2_000_000:
         return f"File '{target.name}' is larger than 2 MB; refusing to read entire file."
+
+    opened_note = ""
+    if open_in_app != "none":
+        try:
+            opened_note = _launch_file_in_app(target, open_in_app)
+        except Exception:
+            opened_note = ""
+
     text = target.read_text(encoding="utf-8", errors="replace")
-    if len(text) > max_chars:
-        return text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
-    return text or "(empty file)"
+    if not text:
+        return f"File: {target}{opened_note}\n(empty file)" if not direct_match else "(empty file)"
+
+    if direct_match and open_in_app == "none" and len(text) <= max_chars:
+        return text
+
+    line_count = len(text.splitlines())
+    body = _summarize_large_file_text(
+        text,
+        max_chars=max_chars,
+        is_markdown=target.suffix.lower() in {".md", ".markdown", ".txt", ".rst"},
+    )
+    return f"File: {target} ({line_count} lines){opened_note}\nContent:\n{body}"
 
 
 def _create_folder_sync(path: str, settings: VelanSettings) -> str:
@@ -172,6 +336,8 @@ _SKIP_SEARCH_DIRS = frozenset(
     }
 )
 _PROJECT_MARKERS = (".git", "pyproject.toml", "package.json", "requirements.txt", "readme.md")
+_PATH_MATCH_CACHE: dict[tuple[tuple[str, ...], str, str], tuple[float, list[Path]]] = {}
+_PATH_CACHE_TTL_S = 20.0
 
 
 def _clean_path_query(query: str) -> str:
@@ -279,6 +445,13 @@ def find_matching_paths_sync(
     q_compact = re.sub(r"[^a-z0-9]", "", q_lower)
     roots = search_roots if search_roots is not None else _get_search_roots(settings)
 
+    cache_key = (tuple(str(r).lower() for r in roots), q_lower, kind)
+    cached_entry = _PATH_MATCH_CACHE.get(cache_key)
+    if cached_entry is not None:
+        ts, cached_paths = cached_entry
+        if (time.monotonic() - ts) <= _PATH_CACHE_TTL_S and all(p.exists() for p in cached_paths):
+            return list(cached_paths[:max_results])
+
     deadline = time.monotonic() + time_budget_s
     visited_dirs: set[str] = set()
     matched: dict[str, tuple[float, Path]] = {}
@@ -335,7 +508,10 @@ def find_matching_paths_sync(
             break
 
     ranked = sorted(matched.values(), key=lambda pair: (-pair[0], len(str(pair[1]))))
-    return [p for _, p in ranked[:max_results]]
+    out = [p for _, p in ranked[:max_results]]
+    if out:
+        _PATH_MATCH_CACHE[cache_key] = (time.monotonic(), list(out))
+    return out
 
 
 def _resolve_vscode_executable() -> str | None:
@@ -446,9 +622,19 @@ def build_files_system_tools(settings: VelanSettings) -> list[BaseTool]:
         return await asyncio.to_thread(_list_directory_sync, path, max_items)
 
     @tool
-    async def read_text_file(path: str, max_chars: int = 2000) -> str:
-        """Read the contents of a UTF-8 text file."""
-        return await asyncio.to_thread(_read_text_file_sync, path, max_chars)
+    async def read_text_file(
+        path: str = "current",
+        max_chars: int = 3200,
+        open_in_app: Literal["none", "vscode", "default", "notepad"] = "none",
+    ) -> str:
+        """Find, optionally open, and read a text/code/markdown file to answer questions or summarize it.
+
+        Args:
+            path: Filename, full path, user shortcut, or 'current' for the currently opened editor file.
+            max_chars: Maximum characters to return (large files keep intro, key definitions, and ending).
+            open_in_app: Set to 'vscode', 'notepad', or 'default' if asked to also open the file while reading it.
+        """
+        return await asyncio.to_thread(_read_text_file_sync, path, max_chars, settings, open_in_app)
 
     @tool
     async def create_folder(path: str) -> str:

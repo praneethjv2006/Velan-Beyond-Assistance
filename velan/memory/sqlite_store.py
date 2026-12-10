@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import json
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 import aiosqlite
@@ -12,6 +14,13 @@ import aiosqlite
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize_routine_trigger(trigger: str) -> str:
+    """Normalize a voice/text routine trigger phrase consistently."""
+    cleaned = re.sub(r"[^\w\s\-']", " ", trigger.strip().lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
 
 
 class SQLiteMemoryStore:
@@ -23,6 +32,7 @@ class SQLiteMemoryStore:
         self._conn: Optional[aiosqlite.Connection] = None
         self._lock = asyncio.Lock()
         self._facts_cache: Optional[list[dict[str, Any]]] = None
+        self._routines_cache: Optional[dict[str, dict[str, Any]]] = None
 
     async def initialize(self) -> None:
         """Open persistent WAL-mode connection and create tables if needed."""
@@ -59,6 +69,17 @@ class SQLiteMemoryStore:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_logs_thread_id ON conversation_logs(thread_id, id DESC);"
             )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS routines (
+                    trigger TEXT PRIMARY KEY,
+                    steps_json TEXT NOT NULL,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
             await conn.commit()
             self._conn = conn
 
@@ -69,6 +90,7 @@ class SQLiteMemoryStore:
                 await self._conn.close()
                 self._conn = None
             self._facts_cache = None
+            self._routines_cache = None
 
     async def _get_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
@@ -174,3 +196,118 @@ class SQLiteMemoryStore:
                 rows = [dict(r) for r in await cursor.fetchall()]
                 rows.reverse()
                 return rows
+
+    async def _load_routines_cache(self) -> dict[str, dict[str, Any]]:
+        if self._routines_cache is not None:
+            return self._routines_cache
+        conn = await self._get_conn()
+        async with self._lock:
+            if self._routines_cache is not None:
+                return self._routines_cache
+            async with conn.execute(
+                "SELECT trigger, steps_json, use_count, created_at, updated_at FROM routines ORDER BY updated_at DESC;"
+            ) as cursor:
+                cache: dict[str, dict[str, Any]] = {}
+                for row in await cursor.fetchall():
+                    item = dict(row)
+                    try:
+                        item["steps"] = json.loads(item.pop("steps_json", "[]"))
+                    except json.JSONDecodeError:
+                        item["steps"] = []
+                    cache[item["trigger"]] = item
+                self._routines_cache = cache
+                return self._routines_cache
+
+    async def upsert_routine(self, trigger: str, steps: list[dict[str, Any]]) -> str:
+        """Save or update a user-trained multi-step routine and return its normalized trigger."""
+        norm = normalize_routine_trigger(trigger)
+        if not norm:
+            raise ValueError("Routine trigger cannot be empty.")
+        if not steps:
+            raise ValueError("Routine must contain at least one step.")
+
+        now = _utc_now_iso()
+        steps_json = json.dumps(steps, ensure_ascii=False)
+        conn = await self._get_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO routines (trigger, steps_json, use_count, created_at, updated_at)
+                VALUES (?, ?, 0, ?, ?)
+                ON CONFLICT(trigger) DO UPDATE SET
+                    steps_json = excluded.steps_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (norm, steps_json, now, now),
+            )
+            await conn.commit()
+            self._routines_cache = None
+        return norm
+
+    async def get_routine(self, trigger: str) -> dict[str, Any] | None:
+        """Fetch a single routine by exact normalized trigger."""
+        norm = normalize_routine_trigger(trigger)
+        if not norm:
+            return None
+        cache = await self._load_routines_cache()
+        item = cache.get(norm)
+        return dict(item) if item is not None else None
+
+    async def find_matching_routine(self, user_text: str) -> dict[str, Any] | None:
+        """Match a user utterance against saved routines (exact or common verb prefix)."""
+        norm = normalize_routine_trigger(user_text)
+        if not norm:
+            return None
+        cache = await self._load_routines_cache()
+        if not cache:
+            return None
+
+        candidates = [norm]
+        stripped = re.sub(r"^(?:please|start|run|launch|enable|activate|do|execute)\s+", "", norm)
+        if stripped and stripped != norm:
+            candidates.append(stripped)
+        if norm.endswith(" routine") or norm.endswith(" mode"):
+            base = norm.rsplit(" ", 1)[0].strip()
+            if base:
+                candidates.append(base)
+
+        for cand in candidates:
+            if cand in cache:
+                return dict(cache[cand])
+            for verb in ("start", "run", "enable", "activate"):
+                prefixed = f"{verb} {cand}"
+                if prefixed in cache:
+                    return dict(cache[prefixed])
+        return None
+
+    async def list_routines(self) -> list[dict[str, Any]]:
+        """List all saved routines ordered by most recently updated."""
+        cache = await self._load_routines_cache()
+        return [dict(v) for v in cache.values()]
+
+    async def increment_routine_use(self, trigger: str) -> None:
+        """Increment execution counter for a replayed routine."""
+        norm = normalize_routine_trigger(trigger)
+        if not norm:
+            return
+        conn = await self._get_conn()
+        async with self._lock:
+            await conn.execute(
+                "UPDATE routines SET use_count = use_count + 1, updated_at = ? WHERE trigger = ?;",
+                (_utc_now_iso(), norm),
+            )
+            await conn.commit()
+            if self._routines_cache and norm in self._routines_cache:
+                self._routines_cache[norm]["use_count"] = int(self._routines_cache[norm].get("use_count", 0)) + 1
+
+    async def delete_routine(self, trigger: str) -> bool:
+        """Delete a saved routine by trigger. Returns True if deleted."""
+        norm = normalize_routine_trigger(trigger)
+        if not norm:
+            return False
+        conn = await self._get_conn()
+        async with self._lock:
+            cursor = await conn.execute("DELETE FROM routines WHERE trigger = ?;", (norm,))
+            await conn.commit()
+            self._routines_cache = None
+            return cursor.rowcount > 0

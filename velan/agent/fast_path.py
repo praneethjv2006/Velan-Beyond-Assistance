@@ -9,13 +9,18 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
 
 from langchain_core.tools import BaseTool
 
+from velan.agent.execution import checkpoint_if_active
 from velan.config import VelanSettings
 from velan.tools.apps_web import APP_ALIASES, WEBSITE_SHORTCUTS
+from velan.tools.routine_tools import validate_routine_steps
 from velan.tools.safety import HIGH_RISK_WEB_KEYWORDS
+
+if TYPE_CHECKING:
+    from velan.memory.sqlite_store import SQLiteMemoryStore
 
 _MULTI_CLAUSE_MARKERS = re.compile(r"\b(?:and|then|also|afterwards|because|if)\b", re.IGNORECASE)
 _FILE_EXT_RE = re.compile(
@@ -31,8 +36,10 @@ async def try_fast_path(
     text: str,
     tool_map: dict[str, BaseTool],
     settings: VelanSettings,
+    sqlite_store: Optional["SQLiteMemoryStore"] = None,
+    last_turn_steps: Optional[list[dict[str, Any]]] = None,
 ) -> str | None:
-    """Return an immediate tool/system reply if text matches a safe unambiguous command, else None."""
+    """Return an immediate tool/system reply if text matches a safe command or saved routine, else None."""
     if not settings.fast_path_enabled:
         return None
 
@@ -41,10 +48,49 @@ async def try_fast_path(
         return None
     lower = cleaned.lower()
 
-    # Never shortcut multi-step commands or destructive verbs
-    if _MULTI_CLAUSE_MARKERS.search(lower):
-        return None
+    # Never shortcut explicit destructive verbs in fast path
     if any(w in lower for w in ("close", "delete", "remove", "kill", "forget", "overwrite", "move", "rename")):
+        return None
+
+    # 0a. Save last successful multi-step turn as a reusable fast-path routine (<15ms, 0 LLM calls)
+    m_save_last = re.fullmatch(
+        r"(?:save|remember|store|train)\s+(?:that|this|those|these|the\s+last(?:\s+steps?)?|last\s+steps?)\s+(?:as|under)\s+(?:a\s+routine\s+(?:called\s+)?)?(.+)",
+        lower,
+    )
+    if m_save_last and sqlite_store is not None:
+        trigger = re.sub(r"^(?:(?:a|an)\s+)?(?:routine|macro|mode)\s+", "", m_save_last.group(1).strip()).strip("\"' ")
+        if not last_turn_steps:
+            return "No recent tool steps to save yet. Run the actions once, then say 'save that as <name>'."
+        cleaned_steps, err = validate_routine_steps(last_turn_steps, tool_map, settings)
+        if err:
+            return f"Could not save routine '{trigger}': {err}"
+        saved_key = await sqlite_store.upsert_routine(trigger, cleaned_steps)
+        names = " -> ".join(s["tool"] for s in cleaned_steps)
+        return f"Saved routine '{saved_key}' ({len(cleaned_steps)} steps: {names}). Say '{saved_key}' anytime to run it instantly."
+
+    # 0b. List saved routines quickly
+    if lower in {"list routines", "show routines", "what routines do i have", "my routines", "show my routines"}:
+        if "list_routines" in tool_map:
+            return str(await tool_map["list_routines"].ainvoke({}))
+
+    # 0c. Replay user-trained multi-step routine from SQLite (<1s, 0 LLM calls)
+    if sqlite_store is not None:
+        routine = await sqlite_store.find_matching_routine(lower)
+        if routine is not None:
+            cleaned_steps, err = validate_routine_steps(routine.get("steps"), tool_map, settings)
+            if err:
+                return None
+            outputs: list[str] = []
+            for step in cleaned_steps:
+                await checkpoint_if_active()
+                res = str(await tool_map[step["tool"]].ainvoke(step["args"])).strip()
+                if res:
+                    outputs.append(res)
+            await sqlite_store.increment_routine_use(routine["trigger"])
+            return " ".join(outputs) if outputs else f"Completed routine '{routine['trigger']}'."
+
+    # Never shortcut ad-hoc multi-step commands not yet saved as a routine
+    if _MULTI_CLAUSE_MARKERS.search(lower):
         return None
 
     # 1. Local time / date

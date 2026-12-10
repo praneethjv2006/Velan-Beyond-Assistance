@@ -210,7 +210,7 @@ async def run_text_loop(
 ) -> None:
     """Interactive text CLI loop sharing the exact same LangGraph & SQLite state."""
     console.print(
-        "[green]Text mode active.[/green] Commands: /facts, /history, /exit "
+        "[green]Text mode active.[/green] Commands: /facts, /routines, /history, /exit "
         "(type pause/wait, continue, or stop while running)"
     )
     await _speak(tts, None, "Velan online and ready in text mode.")
@@ -340,6 +340,16 @@ async def run_text_loop(
                 else:
                     for f in facts:
                         console.print(f"- [bold]{f['key']}[/bold]: {f['value']} ({f['category']})")
+                console.print("\nYou> ", end="")
+                continue
+            if user_text.lower() == "/routines":
+                routines = await sqlite_store.list_routines()
+                if not routines:
+                    console.print("[dim]No saved routines yet.[/dim]")
+                else:
+                    for r in routines:
+                        seq = " -> ".join(s.get("tool", "?") for s in (r.get("steps") or []))
+                        console.print(f"- [bold]{r['trigger']}[/bold]: {seq} (used {r.get('use_count', 0)}x)")
                 console.print("\nYou> ", end="")
                 continue
             if user_text.lower() == "/history":
