@@ -132,6 +132,22 @@ class SQLiteMemoryStore:
                 );
                 """
             )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS calendar_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_date TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    event_time TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_calendar_date ON calendar_events(event_date, event_time, id);"
+            )
             await conn.commit()
             self._conn = conn
 
@@ -627,3 +643,96 @@ class SQLiteMemoryStore:
                     "notes": list(notes),
                     "updated_at": now,
                 }
+
+    async def list_calendar_events(self, month_prefix: str = "") -> list[dict[str, Any]]:
+        """List saved calendar events optionally filtered by 'YYYY-MM' prefix or 'YYYY-MM-DD'."""
+        conn = await self._get_conn()
+        prefix = (month_prefix or "").strip()
+        async with self._lock:
+            if prefix:
+                sql = """
+                    SELECT id, event_date, title, event_time, notes, created_at, updated_at
+                    FROM calendar_events
+                    WHERE event_date LIKE ?
+                    ORDER BY event_date ASC, event_time ASC, id ASC;
+                """
+                params: tuple[Any, ...] = (f"{prefix}%",)
+            else:
+                sql = """
+                    SELECT id, event_date, title, event_time, notes, created_at, updated_at
+                    FROM calendar_events
+                    ORDER BY event_date ASC, event_time ASC, id ASC;
+                """
+                params = ()
+            async with conn.execute(sql, params) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def upsert_calendar_event(
+        self,
+        event_date: str,
+        title: str,
+        event_time: str = "",
+        notes: str = "",
+        event_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Insert a new calendar event or update an existing one by id."""
+        clean_date = (event_date or "").strip()
+        clean_title = (title or "").strip()
+        clean_time = (event_time or "").strip()
+        clean_notes = (notes or "").strip()
+        if not clean_date or not clean_title:
+            raise ValueError("Both event_date and title are required.")
+
+        now = _utc_now_iso()
+        conn = await self._get_conn()
+        async with self._lock:
+            if event_id is not None:
+                await conn.execute(
+                    """
+                    UPDATE calendar_events
+                    SET event_date = ?, title = ?, event_time = ?, notes = ?, updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (clean_date, clean_title, clean_time, clean_notes, now, int(event_id)),
+                )
+                await conn.commit()
+                target_id = int(event_id)
+            else:
+                cursor = await conn.execute(
+                    """
+                    INSERT INTO calendar_events (event_date, title, event_time, notes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (clean_date, clean_title, clean_time, clean_notes, now, now),
+                )
+                await conn.commit()
+                target_id = int(cursor.lastrowid)
+
+            async with conn.execute(
+                """
+                SELECT id, event_date, title, event_time, notes, created_at, updated_at
+                FROM calendar_events
+                WHERE id = ?;
+                """,
+                (target_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is not None:
+                    return dict(row)
+        return {
+            "id": target_id,
+            "event_date": clean_date,
+            "title": clean_title,
+            "event_time": clean_time,
+            "notes": clean_notes,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    async def delete_calendar_event(self, event_id: int) -> bool:
+        """Delete a saved calendar event by id. Returns True if deleted."""
+        conn = await self._get_conn()
+        async with self._lock:
+            cursor = await conn.execute("DELETE FROM calendar_events WHERE id = ?;", (int(event_id),))
+            await conn.commit()
+            return cursor.rowcount > 0

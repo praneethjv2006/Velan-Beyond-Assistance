@@ -100,6 +100,28 @@
           </div>
         </div>
 
+        <!-- Interactive Month/Year Holographic Calendar -->
+        <div class="hud-card calendar-card">
+          <div class="panel-cap">
+            <span>NEURAL CALENDAR</span>
+            <button type="button" class="cal-today-chip" id="calTodayBtn" title="Jump to today">TODAY</button>
+          </div>
+          <div class="cal-nav">
+            <button type="button" class="cal-nav-btn" id="calPrevYear" title="Previous Year">&laquo;</button>
+            <button type="button" class="cal-nav-btn" id="calPrevMonth" title="Previous Month">&lsaquo;</button>
+            <div class="cal-select-wrap">
+              <select id="calMonthSelect" class="cal-select" aria-label="Select Month"></select>
+              <select id="calYearSelect" class="cal-select" aria-label="Select Year"></select>
+            </div>
+            <button type="button" class="cal-nav-btn" id="calNextMonth" title="Next Month">&rsaquo;</button>
+            <button type="button" class="cal-nav-btn" id="calNextYear" title="Next Year">&raquo;</button>
+          </div>
+          <div class="cal-weekdays" aria-hidden="true">
+            <span>SU</span><span>MO</span><span>TU</span><span>WE</span><span>TH</span><span>FR</span><span>SA</span>
+          </div>
+          <div class="cal-grid" id="calGrid"></div>
+        </div>
+
         <div class="hud-card gate-card">
           <div class="panel-cap">
             <span>VOICE SECURITY GATE</span>
@@ -138,13 +160,8 @@
           </div>
         </div>
 
-        <!-- Live Execution Status & Control Console -->
+        <!-- Live Input Mode & Control Console -->
         <div class="core-console">
-          <div class="status-ribbon">
-            <span class="status-key">CORE STATUS</span>
-            <span class="status-value" id="statusBadge">STARTING</span>
-          </div>
-
           <div class="mode-switcher" role="group" aria-label="Input Mode">
             <button class="mode-btn active" data-mode="both" id="modeBothBtn" title="Accept both voice and typed chat inputs">VOICE + CHAT</button>
             <button class="mode-btn" data-mode="chat" id="modeChatBtn" title="Mute mic and use typed chat only">CHAT ONLY</button>
@@ -249,6 +266,38 @@
         </form>
       </section>
     </main>
+  </div>
+
+  <!-- Holographic Calendar Events Popup Modal -->
+  <div class="cal-modal-backdrop hidden" id="calModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="calModalTitle">
+    <div class="cal-modal hud-card">
+      <div class="cal-modal-head">
+        <div>
+          <div class="cal-modal-kicker">TEMPORAL EVENT MATRIX <span class="cal-today-pill hidden" id="calModalTodayBadge">TODAY</span></div>
+          <h2 class="cal-modal-title" id="calModalTitle">Events</h2>
+        </div>
+        <button type="button" class="cal-modal-close" id="calModalClose" title="Close">&times;</button>
+      </div>
+
+      <div class="cal-events-list" id="calEventsList"></div>
+
+      <form class="cal-event-form" id="calEventForm">
+        <div class="cal-form-head">
+          <span id="calFormModeLabel">ADD NEW EVENT</span>
+          <button type="button" class="cal-mini-btn" id="calAddNewBtn">+ NEW</button>
+        </div>
+        <div class="cal-form-grid">
+          <input type="text" id="calEvtTitle" placeholder="Event title (e.g. Project review)" required maxlength="120" />
+          <input type="text" id="calEvtTime" placeholder="Time (e.g. 17:30)" maxlength="24" />
+        </div>
+        <input type="text" id="calEvtNotes" class="cal-notes-input" placeholder="Notes / details (optional)" maxlength="240" />
+        <div class="cal-form-actions">
+          <button type="submit" class="cal-btn-save" id="calSaveBtn">SAVE EVENT</button>
+          <button type="button" class="cal-btn-del hidden" id="calDeleteFormBtn">DELETE</button>
+          <button type="button" class="cal-btn-cancel" id="calCancelModalBtn">CLOSE</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script src="/static/app.js"></script>

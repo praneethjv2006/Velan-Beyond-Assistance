@@ -45,6 +45,30 @@
   const btnConfirmYes = document.getElementById("btnConfirmYes");
   const btnConfirmNo = document.getElementById("btnConfirmNo");
 
+  // Calendar elements
+  const calPrevYear = document.getElementById("calPrevYear");
+  const calPrevMonth = document.getElementById("calPrevMonth");
+  const calNextMonth = document.getElementById("calNextMonth");
+  const calNextYear = document.getElementById("calNextYear");
+  const calTodayBtn = document.getElementById("calTodayBtn");
+  const calMonthSelect = document.getElementById("calMonthSelect");
+  const calYearSelect = document.getElementById("calYearSelect");
+  const calGrid = document.getElementById("calGrid");
+
+  const calModalBackdrop = document.getElementById("calModalBackdrop");
+  const calModalTitle = document.getElementById("calModalTitle");
+  const calModalTodayBadge = document.getElementById("calModalTodayBadge");
+  const calModalClose = document.getElementById("calModalClose");
+  const calEventsList = document.getElementById("calEventsList");
+  const calEventForm = document.getElementById("calEventForm");
+  const calFormModeLabel = document.getElementById("calFormModeLabel");
+  const calAddNewBtn = document.getElementById("calAddNewBtn");
+  const calEvtTitle = document.getElementById("calEvtTitle");
+  const calEvtTime = document.getElementById("calEvtTime");
+  const calEvtNotes = document.getElementById("calEvtNotes");
+  const calDeleteFormBtn = document.getElementById("calDeleteFormBtn");
+  const calCancelModalBtn = document.getElementById("calCancelModalBtn");
+
   const feedScroll = document.getElementById("feedScroll");
   const welcomeCard = document.getElementById("welcomeCard");
   const commandForm = document.getElementById("commandForm");
@@ -264,9 +288,9 @@
     document.body.dataset.status = status;
 
     const label = status.replace(/_/g, " ").toUpperCase();
-    orbStateText.textContent = label;
-    statusBadge.textContent = label;
-    statusDetail.textContent = state.detail || "Ready";
+    if (orbStateText) orbStateText.textContent = label;
+    if (statusBadge) statusBadge.textContent = label;
+    if (statusDetail) statusDetail.textContent = state.detail || "Ready";
 
     const thinkOn = Boolean(state.think_enabled);
     btnThinkToggle.classList.toggle("active", thinkOn);
@@ -598,10 +622,366 @@
       case "system_notice":
         appendProactiveCard("system", ev.text || "");
         break;
+      case "calendar_updated":
+        fetchMonthEvents();
+        break;
       default:
         break;
     }
   }
+
+  // ---- Interactive Neural Calendar & Events Popup ----
+  const todayDateObj = new Date();
+  let calViewYear = todayDateObj.getFullYear();
+  let calViewMonth = todayDateObj.getMonth(); // 0-11
+  let selectedDateStr = null;
+  let editingEventId = null;
+  let monthEventsByDate = new Map();
+
+  function toISODate(y, mZero, d) {
+    return `${y}-${String(mZero + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+
+  function todayISODate() {
+    const t = new Date();
+    return toISODate(t.getFullYear(), t.getMonth(), t.getDate());
+  }
+
+  function populateCalendarSelectors() {
+    if (!calMonthSelect || !calYearSelect) return;
+    if (!calMonthSelect.options.length) {
+      MONTHS.forEach((mName, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = mName;
+        calMonthSelect.appendChild(opt);
+      });
+    }
+    const baseYear = new Date().getFullYear();
+    const minY = Math.min(baseYear - 10, calViewYear - 5);
+    const maxY = Math.max(baseYear + 10, calViewYear + 5);
+    calYearSelect.innerHTML = "";
+    for (let y = minY; y <= maxY; y++) {
+      const opt = document.createElement("option");
+      opt.value = String(y);
+      opt.textContent = String(y);
+      calYearSelect.appendChild(opt);
+    }
+    calMonthSelect.value = String(calViewMonth);
+    calYearSelect.value = String(calViewYear);
+  }
+
+  async function fetchMonthEvents() {
+    if (!calGrid) return;
+    const prefix = `${calViewYear}-${String(calViewMonth + 1).padStart(2, "0")}`;
+    try {
+      const resp = await fetch(`/api/calendar?month=${encodeURIComponent(prefix)}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const grouped = new Map();
+        (data.events || []).forEach((evt) => {
+          const d = evt.event_date;
+          if (!grouped.has(d)) grouped.set(d, []);
+          grouped.get(d).push(evt);
+        });
+        monthEventsByDate = grouped;
+      }
+    } catch (_) {}
+    renderCalendarGrid();
+    if (calModalBackdrop && !calModalBackdrop.classList.contains("hidden") && selectedDateStr) {
+      renderModalEventList();
+    }
+  }
+
+  function renderCalendarGrid() {
+    if (!calGrid) return;
+    populateCalendarSelectors();
+    calGrid.innerHTML = "";
+
+    const firstDow = new Date(calViewYear, calViewMonth, 1).getDay();
+    const daysInMonth = new Date(calViewYear, calViewMonth + 1, 0).getDate();
+    const prevMonthDays = new Date(calViewYear, calViewMonth, 0).getDate();
+    const todayStr = todayISODate();
+
+    // Leading days from previous month
+    for (let i = firstDow - 1; i >= 0; i--) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cal-cell is-muted";
+      btn.textContent = String(prevMonthDays - i);
+      btn.disabled = true;
+      calGrid.appendChild(btn);
+    }
+
+    // Current month days
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = toISODate(calViewYear, calViewMonth, day);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cal-cell";
+      if (iso === todayStr) btn.classList.add("is-today");
+      if (iso === selectedDateStr) btn.classList.add("is-selected");
+      btn.textContent = String(day);
+      btn.dataset.date = iso;
+
+      const evts = monthEventsByDate.get(iso) || [];
+      if (evts.length > 0) {
+        const dot = document.createElement("span");
+        dot.className = "cal-dot";
+        dot.title = `${evts.length} event(s)`;
+        btn.appendChild(dot);
+      }
+
+      btn.addEventListener("click", () => openDateModal(iso));
+      calGrid.appendChild(btn);
+    }
+
+    // Trailing filler cells to keep 6 rows clean
+    const totalCells = firstDow + daysInMonth;
+    const remainder = (7 - (totalCells % 7)) % 7;
+    for (let j = 1; j <= remainder; j++) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cal-cell is-muted";
+      btn.textContent = String(j);
+      btn.disabled = true;
+      calGrid.appendChild(btn);
+    }
+  }
+
+  function resetEventForm() {
+    editingEventId = null;
+    if (calFormModeLabel) calFormModeLabel.textContent = "ADD NEW EVENT";
+    if (calEvtTitle) calEvtTitle.value = "";
+    if (calEvtTime) calEvtTime.value = "";
+    if (calEvtNotes) calEvtNotes.value = "";
+    if (calDeleteFormBtn) calDeleteFormBtn.classList.add("hidden");
+  }
+
+  function startEditEvent(evt) {
+    editingEventId = evt.id;
+    if (calFormModeLabel) calFormModeLabel.textContent = "EDITING EVENT";
+    if (calEvtTitle) {
+      calEvtTitle.value = evt.title || "";
+      calEvtTitle.focus();
+    }
+    if (calEvtTime) calEvtTime.value = evt.event_time || "";
+    if (calEvtNotes) calEvtNotes.value = evt.notes || "";
+    if (calDeleteFormBtn) calDeleteFormBtn.classList.remove("hidden");
+  }
+
+  async function removeEvent(eventId) {
+    try {
+      const resp = await fetch(`/api/calendar/${eventId}`, { method: "DELETE" });
+      if (resp.ok) {
+        if (editingEventId === eventId) resetEventForm();
+        await fetchMonthEvents();
+      }
+    } catch (_) {}
+  }
+
+  function renderModalEventList() {
+    if (!calEventsList || !selectedDateStr) return;
+    calEventsList.innerHTML = "";
+    const evts = monthEventsByDate.get(selectedDateStr) || [];
+    if (!evts.length) {
+      const empty = document.createElement("div");
+      empty.className = "cal-empty-msg";
+      empty.textContent = "No events scheduled for this date. Add one below.";
+      calEventsList.appendChild(empty);
+      return;
+    }
+
+    evts.forEach((evt) => {
+      const row = document.createElement("div");
+      row.className = "cal-evt-row";
+
+      const info = document.createElement("div");
+      info.className = "cal-evt-info";
+      const top = document.createElement("div");
+      top.className = "cal-evt-top";
+
+      const timeTag = document.createElement("span");
+      timeTag.className = "cal-evt-time";
+      timeTag.textContent = evt.event_time ? evt.event_time : "ALL DAY";
+      const titleEl = document.createElement("span");
+      titleEl.className = "cal-evt-title";
+      titleEl.textContent = evt.title;
+      top.appendChild(timeTag);
+      top.appendChild(titleEl);
+      info.appendChild(top);
+
+      if (evt.notes) {
+        const notesEl = document.createElement("div");
+        notesEl.className = "cal-evt-notes";
+        notesEl.textContent = evt.notes;
+        info.appendChild(notesEl);
+      }
+
+      const btns = document.createElement("div");
+      btns.className = "cal-evt-btns";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "cal-row-btn";
+      editBtn.textContent = "EDIT";
+      editBtn.addEventListener("click", () => startEditEvent(evt));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "cal-row-btn del";
+      delBtn.textContent = "DELETE";
+      delBtn.addEventListener("click", () => removeEvent(evt.id));
+
+      btns.appendChild(editBtn);
+      btns.appendChild(delBtn);
+      row.appendChild(info);
+      row.appendChild(btns);
+      calEventsList.appendChild(row);
+    });
+  }
+
+  async function openDateModal(isoDate) {
+    selectedDateStr = isoDate;
+    renderCalendarGrid();
+    resetEventForm();
+
+    if (calModalTitle) {
+      const parts = isoDate.split("-").map(Number);
+      const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+      calModalTitle.textContent = dt.toLocaleDateString(undefined, {
+        weekday: "long",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+    }
+    if (calModalTodayBadge) {
+      calModalTodayBadge.classList.toggle("hidden", isoDate !== todayISODate());
+    }
+    if (calModalBackdrop) {
+      calModalBackdrop.classList.remove("hidden");
+    }
+    await fetchMonthEvents();
+    renderModalEventList();
+  }
+
+  function closeDateModal() {
+    if (calModalBackdrop) {
+      calModalBackdrop.classList.add("hidden");
+    }
+    resetEventForm();
+  }
+
+  if (calPrevMonth) {
+    calPrevMonth.addEventListener("click", () => {
+      calViewMonth -= 1;
+      if (calViewMonth < 0) {
+        calViewMonth = 11;
+        calViewYear -= 1;
+      }
+      fetchMonthEvents();
+    });
+  }
+  if (calNextMonth) {
+    calNextMonth.addEventListener("click", () => {
+      calViewMonth += 1;
+      if (calViewMonth > 11) {
+        calViewMonth = 0;
+        calViewYear += 1;
+      }
+      fetchMonthEvents();
+    });
+  }
+  if (calPrevYear) {
+    calPrevYear.addEventListener("click", () => {
+      calViewYear -= 1;
+      fetchMonthEvents();
+    });
+  }
+  if (calNextYear) {
+    calNextYear.addEventListener("click", () => {
+      calViewYear += 1;
+      fetchMonthEvents();
+    });
+  }
+  if (calTodayBtn) {
+    calTodayBtn.addEventListener("click", () => {
+      const now = new Date();
+      calViewYear = now.getFullYear();
+      calViewMonth = now.getMonth();
+      selectedDateStr = todayISODate();
+      fetchMonthEvents();
+    });
+  }
+  if (calMonthSelect) {
+    calMonthSelect.addEventListener("change", () => {
+      calViewMonth = Number(calMonthSelect.value);
+      fetchMonthEvents();
+    });
+  }
+  if (calYearSelect) {
+    calYearSelect.addEventListener("change", () => {
+      calViewYear = Number(calYearSelect.value);
+      fetchMonthEvents();
+    });
+  }
+
+  if (calAddNewBtn) {
+    calAddNewBtn.addEventListener("click", () => {
+      resetEventForm();
+      if (calEvtTitle) calEvtTitle.focus();
+    });
+  }
+  if (calDeleteFormBtn) {
+    calDeleteFormBtn.addEventListener("click", () => {
+      if (editingEventId !== null) {
+        removeEvent(editingEventId);
+      }
+    });
+  }
+  if (calModalClose) calModalClose.addEventListener("click", closeDateModal);
+  if (calCancelModalBtn) calCancelModalBtn.addEventListener("click", closeDateModal);
+  if (calModalBackdrop) {
+    calModalBackdrop.addEventListener("click", (e) => {
+      if (e.target === calModalBackdrop) closeDateModal();
+    });
+  }
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && calModalBackdrop && !calModalBackdrop.classList.contains("hidden")) {
+      closeDateModal();
+    }
+  });
+
+  if (calEventForm) {
+    calEventForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!selectedDateStr) return;
+      const title = (calEvtTitle ? calEvtTitle.value : "").trim();
+      if (!title) return;
+      const event_time = (calEvtTime ? calEvtTime.value : "").trim();
+      const notes = (calEvtNotes ? calEvtNotes.value : "").trim();
+
+      const body = { event_date: selectedDateStr, title, event_time, notes };
+      const url = editingEventId !== null ? `/api/calendar/${editingEventId}` : "/api/calendar";
+      const method = editingEventId !== null ? "PUT" : "POST";
+
+      try {
+        const resp = await fetch(url, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (resp.ok) {
+          resetEventForm();
+          await fetchMonthEvents();
+        }
+      } catch (_) {}
+    });
+  }
+
+  renderCalendarGrid();
+  fetchMonthEvents();
 
   function connectWS() {
     const proto = window.location.protocol === "https:" ? "wss" : "ws";

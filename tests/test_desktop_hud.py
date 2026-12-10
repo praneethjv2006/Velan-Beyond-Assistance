@@ -98,6 +98,14 @@ def test_hud_server_http_and_websocket(tmp_path: Path) -> None:
                 r_idx = await client.get(server.url)
                 assert r_idx.status_code == 200
                 assert "VELAN // Autonomous Neural HUD" in r_idx.text
+                assert "status-ribbon" not in r_idx.text
+                # Calendar is positioned after Local Storage Nodes and before Voice Security Gate
+                pos_storage = r_idx.text.index("LOCAL STORAGE NODES")
+                pos_cal = r_idx.text.index("NEURAL CALENDAR")
+                pos_gate = r_idx.text.index("VOICE SECURITY GATE")
+                assert pos_storage < pos_cal < pos_gate
+                assert "calModalBackdrop" in r_idx.text
+                assert "SAVE EVENT" in r_idx.text
                 r_health = await client.get(f"http://127.0.0.1:{port}/api/health")
                 assert r_health.status_code == 200
                 assert r_health.json()["ok"] is True
@@ -122,6 +130,75 @@ def test_hud_server_http_and_websocket(tmp_path: Path) -> None:
                 assert dispatched == [{"type": "control", "action": "stop"}]
         finally:
             await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_hud_calendar_sqlite_persistence_and_crud(tmp_path: Path) -> None:
+    db_path = tmp_path / "cal_mem.db"
+
+    async def _run() -> None:
+        bus = UIEventBus()
+        bus.bind_loop()
+        store1 = SQLiteMemoryStore(db_path)
+        await store1.initialize()
+        port = pick_available_port("127.0.0.1", 18775)
+        server1 = HUDServer(bus, host="127.0.0.1", port=port, sqlite_store=store1)
+        await server1.start()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r_add = await client.post(
+                    f"http://127.0.0.1:{port}/api/calendar",
+                    json={
+                        "event_date": "2026-12-10",
+                        "title": "Team Sync",
+                        "event_time": "17:30",
+                        "notes": "Review HUD layout",
+                    },
+                )
+                assert r_add.status_code == 200
+                created = r_add.json()["event"]
+                assert created["title"] == "Team Sync"
+                eid = created["id"]
+
+                r_edit = await client.put(
+                    f"http://127.0.0.1:{port}/api/calendar/{eid}",
+                    json={
+                        "event_date": "2026-12-10",
+                        "title": "Team Sync Updated",
+                        "event_time": "18:00",
+                        "notes": "Updated notes",
+                    },
+                )
+                assert r_edit.status_code == 200
+                assert r_edit.json()["event"]["title"] == "Team Sync Updated"
+        finally:
+            await server1.stop()
+            await store1.close()
+
+        # Simulate restart with fresh SQLiteMemoryStore + HUDServer
+        store2 = SQLiteMemoryStore(db_path)
+        await store2.initialize()
+        port2 = pick_available_port("127.0.0.1", 18776)
+        server2 = HUDServer(bus, host="127.0.0.1", port=port2, sqlite_store=store2)
+        await server2.start()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r_list = await client.get(f"http://127.0.0.1:{port2}/api/calendar?month=2026-12")
+                assert r_list.status_code == 200
+                evts = r_list.json()["events"]
+                assert len(evts) == 1
+                assert evts[0]["title"] == "Team Sync Updated"
+                assert evts[0]["event_time"] == "18:00"
+
+                r_del = await client.delete(f"http://127.0.0.1:{port2}/api/calendar/{evts[0]['id']}")
+                assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+
+                r_empty = await client.get(f"http://127.0.0.1:{port2}/api/calendar?month=2026-12")
+                assert r_empty.json()["events"] == []
+        finally:
+            await server2.stop()
+            await store2.close()
 
     asyncio.run(_run())
 

@@ -309,6 +309,7 @@ async def _run_ui_backend(
     # Seed previous chat/voice history into the HUD immediately (~30ms) before model init
     try:
         await sqlite_store.initialize()
+        server.set_sqlite_store(sqlite_store)
         past_turns = await sqlite_store.get_recent_turns(thread_id, limit=50)
         bus.seed_history(past_turns)
     except Exception as exc:
