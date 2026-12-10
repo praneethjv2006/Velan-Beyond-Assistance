@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VELAN // Autonomous Neural HUD</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body data-status="starting">
@@ -57,6 +58,12 @@
           <span class="dial-ring"></span>
           <span class="dial-glyph">◉</span>
           <span class="dial-label">TTS: ON</span>
+        </button>
+
+        <button class="dial-btn toggle-chip active" id="btnVoiceToggle" title="Toggle voice listening mode on/off">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">✦</span>
+          <span class="dial-label">VOICE: ON</span>
         </button>
 
         <button class="dial-btn toggle-chip active" id="btnWakeToggle" title="Toggle 'velan' wake word requirement">
@@ -160,14 +167,11 @@
           </div>
         </div>
 
-        <!-- Live Input Mode & Control Console -->
-        <div class="core-console">
-          <div class="mode-switcher" role="group" aria-label="Input Mode">
-            <button class="mode-btn active" data-mode="both" id="modeBothBtn" title="Accept both voice and typed chat inputs">VOICE + CHAT</button>
-            <button class="mode-btn" data-mode="chat" id="modeChatBtn" title="Mute mic and use typed chat only">CHAT ONLY</button>
-            <button class="mode-btn" data-mode="voice" id="modeVoiceBtn" title="Voice primary mode">VOICE</button>
-          </div>
+        <!-- Single-Line Borderless Live Subtitles -->
+        <div class="subtitle-caption is-hidden" id="subtitleCaption" aria-live="polite"></div>
 
+        <!-- Live Control Console -->
+        <div class="core-console">
           <div class="control-deck">
             <button class="ctrl-btn btn-start" id="btnStart" title="Start / Activate listening (or send drafted chat)">
               <span class="ctrl-icon">&#9654;</span>
@@ -238,33 +242,35 @@
         </div>
       </section>
 
-      <!-- RIGHT RAIL: Bracketed Chat-Like Neural Stream & Cognitive Feed -->
-      <section class="rail-right stream-pane hud-card">
-        <div class="stream-header">
-          <span>NEURAL CHAT &amp; THINKING STREAM</span>
-          <div class="stream-header-right">
-            <span class="input-mode-tag" id="headerModeTag">INPUT: VOICE + CHAT</span>
-            <button class="clear-btn" id="btnClearFeed" title="Clear visible feed">CLEAR</button>
+      <!-- RIGHT RAIL: Top-Right Compact Neural Chat + Standalone Bottom-Right Command Input -->
+      <aside class="rail-right">
+        <section class="stream-pane hud-card">
+          <div class="stream-header">
+            <span>NEURAL CHAT &amp; THINKING STREAM</span>
+            <div class="stream-header-right">
+              <span class="input-mode-tag" id="headerModeTag">INPUT: VOICE + CHAT</span>
+              <button class="clear-btn" id="btnClearFeed" title="Clear visible feed">CLEAR</button>
+            </div>
           </div>
-        </div>
 
-        <div class="feed-scroll" id="feedScroll">
-          <div class="welcome-card" id="welcomeCard">
-            <div class="welcome-title">NEURAL LINK STANDBY</div>
-            <p>Speak <strong>"Velan..."</strong> or type below. Previous conversations load here automatically alongside live thinking, tool actions, and responses.</p>
+          <div class="feed-scroll" id="feedScroll">
+            <div class="welcome-card" id="welcomeCard">
+              <div class="welcome-title">NEURAL LINK STANDBY</div>
+              <p>Speak <strong>"Velan..."</strong> or type below. Previous conversations load here automatically alongside live thinking, tool actions, and responses.</p>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <form class="command-bar" id="commandForm">
+        <form class="command-bar hud-card" id="commandForm">
           <input
             type="text"
             id="commandInput"
             placeholder="Transmit chat command or ask anything... (Enter)"
             autocomplete="off"
           />
-          <button type="submit" class="send-btn" id="btnSend">TRANSMIT</button>
+          <button type="submit" class="send-btn" id="btnSend" title="Send command" aria-label="Send">&#9654;&#9654;</button>
         </form>
-      </section>
+      </aside>
     </main>
   </div>
 

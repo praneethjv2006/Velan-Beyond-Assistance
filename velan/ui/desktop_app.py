@@ -79,16 +79,33 @@ def render_velan_icon_image(size: int = 256) -> Image.Image:
 
 
 def ensure_velan_icon(icon_path: Path = DEFAULT_ICON_PATH) -> tuple[Path, Image.Image]:
-    """Ensure the multi-resolution Windows .ico file exists and return (path, image)."""
+    """Return (path, image) using the existing .ico on disk, generating one only if missing."""
     icon_path.parent.mkdir(parents=True, exist_ok=True)
+    if icon_path.exists():
+        try:
+            with Image.open(icon_path) as loaded:
+                img = loaded.convert("RGBA")
+            return icon_path, img
+        except Exception as exc:
+            logger.warning("Failed reading custom icon %s (%s); generating fallback.", icon_path, exc)
     img = render_velan_icon_image(256)
-    if not icon_path.exists():
-        img.save(
-            icon_path,
-            format="ICO",
-            sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-        )
+    img.save(
+        icon_path,
+        format="ICO",
+        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+    )
     return icon_path, img
+
+
+def refresh_windows_icon_cache() -> None:
+    """Notify Windows Shell/Explorer that shortcut or file icons changed."""
+    if sys.platform != "win32":
+        return
+    try:
+        # SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0x0000)
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
 
 
 def _resolve_pythonw() -> Path:
@@ -226,6 +243,7 @@ def install_shortcuts(
             icon_path=icon_path,
         )
         created.append(lnk)
+    refresh_windows_icon_cache()
     return created
 
 
@@ -556,6 +574,24 @@ def launch_desktop_hud(
         hwnd = _resolve_hwnd(win)
         if hwnd:
             stamp_window_app_user_model_id(hwnd, icon_path=icon_path)
+            if sys.platform == "win32" and icon_path.exists():
+                try:
+                    import win32con
+                    import win32gui
+
+                    for icon_slot, size_px in ((win32con.ICON_SMALL, 16), (win32con.ICON_BIG, 32)):
+                        hicon = win32gui.LoadImage(
+                            0,
+                            str(icon_path),
+                            win32con.IMAGE_ICON,
+                            size_px,
+                            size_px,
+                            win32con.LR_LOADFROMFILE,
+                        )
+                        if hicon:
+                            win32gui.SendMessage(hwnd, win32con.WM_SETICON, icon_slot, hicon)
+                except Exception:
+                    pass
 
     def _on_shown() -> None:
         _apply_taskbar_identity()

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from velan.memory.sqlite_store import SQLiteMemoryStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 
 def _read_telemetry() -> dict[str, Any]:
@@ -88,6 +89,13 @@ def create_hud_app(
     @app.get("/")
     async def index() -> FileResponse:
         return FileResponse(str(STATIC_DIR / "index.html"))
+
+    @app.get("/favicon.ico")
+    async def favicon() -> FileResponse:
+        ico = ASSETS_DIR / "velan.ico"
+        if not ico.exists():
+            raise HTTPException(status_code=404, detail="Icon not found")
+        return FileResponse(str(ico), media_type="image/x-icon", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:

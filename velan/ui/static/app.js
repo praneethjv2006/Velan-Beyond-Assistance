@@ -30,8 +30,8 @@
 
   const btnThinkToggle = document.getElementById("btnThinkToggle");
   const btnTtsToggle = document.getElementById("btnTtsToggle");
+  const btnVoiceToggle = document.getElementById("btnVoiceToggle");
   const btnWakeToggle = document.getElementById("btnWakeToggle");
-  const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
   const quickDialButtons = Array.from(document.querySelectorAll(".dial-btn[data-quick]"));
 
   const btnStart = document.getElementById("btnStart");
@@ -71,6 +71,7 @@
 
   const feedScroll = document.getElementById("feedScroll");
   const welcomeCard = document.getElementById("welcomeCard");
+  const subtitleCaption = document.getElementById("subtitleCaption");
   const commandForm = document.getElementById("commandForm");
   const commandInput = document.getElementById("commandInput");
 
@@ -80,6 +81,12 @@
   let activeAnswerCard = null;
   let activeVoiceWarnEl = null;
   let historyRendered = false;
+  let currentStatus = "starting";
+  let liveAnswerText = "";
+  let subtitleTimer = null;
+  let subtitleHideTimer = null;
+  let subtitleSequenceDone = true;
+  const SUBTITLE_MAX_CHARS = 52;
   const openActionCards = new Map();
   const sessionStartedAt = Date.now();
 
@@ -198,10 +205,10 @@
       });
       ctx.globalAlpha = 1;
 
-      // Bottom-right futuristic hex cluster (like reference image)
+      // Bottom-right futuristic hex cluster placed cleanly in open mid-right space above input bar
       const pulseHex = 0.14 + 0.08 * Math.sin(now * 0.002);
       const baseX = w - 135;
-      const baseY = h - 75;
+      const baseY = h - 145;
       const hexOffsets = [
         [0, 0], [28, -16], [28, 16], [56, 0], [56, 32], [84, 16],
       ];
@@ -242,6 +249,133 @@
   }
   updateClock();
   setInterval(updateClock, 1000);
+
+  function isBusyStatus(st) {
+    return ["running", "thinking", "running_tool", "speaking", "verifying"].includes(st);
+  }
+
+  function clearSubtitleTimer() {
+    if (subtitleTimer) {
+      clearTimeout(subtitleTimer);
+      subtitleTimer = null;
+    }
+    if (subtitleHideTimer) {
+      clearTimeout(subtitleHideTimer);
+      subtitleHideTimer = null;
+    }
+  }
+
+  function showSubtitleLine(text) {
+    if (!subtitleCaption) return;
+    if (subtitleHideTimer) {
+      clearTimeout(subtitleHideTimer);
+      subtitleHideTimer = null;
+    }
+    subtitleCaption.textContent = text;
+    subtitleCaption.classList.remove("is-hidden", "is-fading");
+  }
+
+  function hideSubtitle(delayMs = 0) {
+    if (!subtitleCaption) return;
+    if (subtitleHideTimer) {
+      clearTimeout(subtitleHideTimer);
+      subtitleHideTimer = null;
+    }
+    const doHide = () => {
+      if (!subtitleCaption) return;
+      subtitleCaption.classList.add("is-hidden");
+      setTimeout(() => {
+        if (subtitleCaption && subtitleCaption.classList.contains("is-hidden")) {
+          subtitleCaption.textContent = "";
+        }
+      }, 220);
+    };
+    if (delayMs > 0) {
+      subtitleHideTimer = setTimeout(doHide, delayMs);
+    } else {
+      doHide();
+    }
+  }
+
+  function splitSubtitleChunks(text, maxLen = SUBTITLE_MAX_CHARS) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return [];
+    if (clean.length <= maxLen) return [clean];
+
+    const sentences = clean.split(/(?<=[.!?])\s+/);
+    const chunks = [];
+    let cur = "";
+
+    const pushChunk = (piece) => {
+      const words = piece.split(" ");
+      for (const word of words) {
+        if (!cur) {
+          cur = word.length > maxLen ? `${word.slice(0, maxLen - 1)}…` : word;
+        } else if (cur.length + 1 + word.length <= maxLen) {
+          cur += ` ${word}`;
+        } else {
+          chunks.push(cur);
+          cur = word.length > maxLen ? `${word.slice(0, maxLen - 1)}…` : word;
+        }
+      }
+    };
+
+    for (const s of sentences) {
+      if (!s) continue;
+      if (!cur && s.length <= maxLen) {
+        cur = s;
+      } else if (cur && cur.length + 1 + s.length <= maxLen) {
+        cur += ` ${s}`;
+      } else {
+        if (cur) {
+          chunks.push(cur);
+          cur = "";
+        }
+        if (s.length <= maxLen) {
+          cur = s;
+        } else {
+          pushChunk(s);
+        }
+      }
+    }
+    if (cur) chunks.push(cur);
+    return chunks;
+  }
+
+  function tailSubtitleChunk(text, maxLen = SUBTITLE_MAX_CHARS) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (clean.length <= maxLen) return clean;
+    const chunks = splitSubtitleChunks(clean, maxLen);
+    return chunks.length ? chunks[chunks.length - 1] : clean.slice(-maxLen);
+  }
+
+  function playSubtitleSequence(text) {
+    clearSubtitleTimer();
+    const chunks = splitSubtitleChunks(text, SUBTITLE_MAX_CHARS);
+    if (!chunks.length) {
+      subtitleSequenceDone = true;
+      hideSubtitle();
+      return;
+    }
+    subtitleSequenceDone = false;
+    let idx = 0;
+    const showChunk = () => {
+      if (!subtitleCaption) return;
+      showSubtitleLine(chunks[idx]);
+      if (idx + 1 < chunks.length) {
+        const delayMs = Math.max(1800, Math.min(3600, chunks[idx].length * 48));
+        idx += 1;
+        subtitleTimer = setTimeout(showChunk, delayMs);
+      } else {
+        subtitleSequenceDone = true;
+        if (!isBusyStatus(currentStatus)) {
+          hideSubtitle(1200);
+        }
+      }
+    };
+    showChunk();
+  }
 
   function hideWelcome() {
     if (welcomeCard) {
@@ -284,8 +418,14 @@
   }
 
   function applyState(state) {
+    const prevStatus = currentStatus;
     const status = (state.status || "idle").toLowerCase();
+    currentStatus = status;
     document.body.dataset.status = status;
+
+    if (isBusyStatus(prevStatus) && !isBusyStatus(status) && subtitleSequenceDone) {
+      hideSubtitle(550);
+    }
 
     const label = status.replace(/_/g, " ").toUpperCase();
     if (orbStateText) orbStateText.textContent = label;
@@ -305,11 +445,12 @@
     btnWakeToggle.querySelector(".dial-label").textContent = wakeOn ? "WAKE: ON" : "WAKE: OFF";
 
     const inputMode = (state.input_mode || "both").toLowerCase();
-    modeButtons.forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mode === inputMode);
-    });
-    const modeLabel =
-      inputMode === "chat" ? "CHAT ONLY" : inputMode === "voice" ? "VOICE" : "VOICE + CHAT";
+    const voiceOn = inputMode !== "chat";
+    if (btnVoiceToggle) {
+      btnVoiceToggle.classList.toggle("active", voiceOn);
+      btnVoiceToggle.querySelector(".dial-label").textContent = voiceOn ? "VOICE: ON" : "VOICE: OFF";
+    }
+    const modeLabel = voiceOn ? "VOICE + CHAT" : "CHAT ONLY";
     headerModeTag.textContent = `INPUT: ${modeLabel}`;
 
     const micActive = state.mic_active !== false;
@@ -347,7 +488,7 @@
       setGaugeArc(ramArc, data.ram_pct);
     }
     if (typeof data.battery_pct === "number") {
-      teleBat.textContent = `${data.battery_pct}%${data.battery_plugged ? "⚡" : ""}`;
+      teleBat.textContent = `${data.battery_pct}%`;
       setGaugeArc(batArc, data.battery_pct);
     } else {
       teleBat.textContent = "AC";
@@ -375,6 +516,12 @@
     hideWelcome();
     finalizeThinking();
     activeAnswerCard = null;
+    if (!ev.history) {
+      liveAnswerText = "";
+      subtitleSequenceDone = true;
+      clearSubtitleTimer();
+      hideSubtitle();
+    }
     if (!ev.history && activeVoiceWarnEl && activeVoiceWarnEl.parentNode) {
       activeVoiceWarnEl.remove();
       activeVoiceWarnEl = null;
@@ -527,14 +674,26 @@
     const card = ensureAnswerCard({});
     const body = card.querySelector(".answer-body");
     body.textContent += delta;
+    liveAnswerText += delta;
+    clearSubtitleTimer();
+    subtitleSequenceDone = false;
+    const liveCap = tailSubtitleChunk(liveAnswerText);
+    if (liveCap) {
+      showSubtitleLine(liveCap);
+    }
     scrollBottom();
   }
 
   function finalizeAnswer(ev) {
     const card = ensureAnswerCard(ev);
     const body = card.querySelector(".answer-body");
-    body.textContent = (ev && ev.text) || body.textContent || "Done.";
+    const finalText = (ev && ev.text) || body.textContent || "Done.";
+    body.textContent = finalText;
     activeAnswerCard = null;
+    if (!ev || !ev.history) {
+      liveAnswerText = "";
+      playSubtitleSequence(finalText);
+    }
     scrollBottom();
   }
 
@@ -726,6 +885,7 @@
 
       const evts = monthEventsByDate.get(iso) || [];
       if (evts.length > 0) {
+        btn.classList.add("has-events");
         const dot = document.createElement("span");
         dot.className = "cal-dot";
         dot.title = `${evts.length} event(s)`;
@@ -1031,19 +1191,18 @@
     const next = !btnTtsToggle.classList.contains("active");
     sendCommand({ type: "toggle_tts", enabled: next });
   });
-  btnWakeToggle.addEventListener("click", () => {
-    const next = !btnWakeToggle.classList.contains("active");
-    sendCommand({ type: "toggle_wake_word", enabled: next });
-  });
-
-  modeButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mode = btn.dataset.mode || "both";
-      sendCommand({ type: "set_input_mode", mode });
-      if (mode === "chat") {
+  if (btnVoiceToggle) {
+    btnVoiceToggle.addEventListener("click", () => {
+      const nextOn = !btnVoiceToggle.classList.contains("active");
+      sendCommand({ type: "set_input_mode", mode: nextOn ? "both" : "chat" });
+      if (!nextOn) {
         commandInput.focus();
       }
     });
+  }
+  btnWakeToggle.addEventListener("click", () => {
+    const next = !btnWakeToggle.classList.contains("active");
+    sendCommand({ type: "toggle_wake_word", enabled: next });
   });
 
   btnConfirmYes.addEventListener("click", () => sendCommand({ type: "confirm", approved: true }));
@@ -1055,6 +1214,10 @@
     activeAnswerCard = null;
     activeVoiceWarnEl = null;
     historyRendered = false;
+    liveAnswerText = "";
+    subtitleSequenceDone = true;
+    clearSubtitleTimer();
+    hideSubtitle();
     openActionCards.clear();
   });
 

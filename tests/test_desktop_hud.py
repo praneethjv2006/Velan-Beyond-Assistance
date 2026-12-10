@@ -106,6 +106,21 @@ def test_hud_server_http_and_websocket(tmp_path: Path) -> None:
                 assert pos_storage < pos_cal < pos_gate
                 assert "calModalBackdrop" in r_idx.text
                 assert "SAVE EVENT" in r_idx.text
+                pos_reactor = r_idx.text.index('id="reactorScene"')
+                pos_subtitle = r_idx.text.index('id="subtitleCaption"')
+                pos_ctrl = r_idx.text.index('id="btnStart"')
+                assert pos_reactor < pos_subtitle < pos_ctrl
+                assert 'class="subtitle-stage"' not in r_idx.text
+                assert 'id="modeBothBtn"' not in r_idx.text
+                pos_voice = r_idx.text.index('id="btnVoiceToggle"')
+                pos_wake = r_idx.text.index('id="btnWakeToggle"')
+                assert pos_voice < pos_wake
+                pos_stream_close = r_idx.text.index("</section>", r_idx.text.index('class="stream-pane hud-card"'))
+                pos_cmd = r_idx.text.index('id="commandForm"')
+                assert pos_stream_close < pos_cmd
+                r_ico = await client.get(f"http://127.0.0.1:{port}/favicon.ico")
+                assert r_ico.status_code == 200
+                assert len(r_ico.content) > 1000
                 r_health = await client.get(f"http://127.0.0.1:{port}/api/health")
                 assert r_health.status_code == 200
                 assert r_health.json()["ok"] is True
