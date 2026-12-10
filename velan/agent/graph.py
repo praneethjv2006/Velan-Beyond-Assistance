@@ -38,6 +38,7 @@ from velan.memory.sqlite_store import SQLiteMemoryStore
 from velan.tools.registry import build_tool_bundle, select_tools_for_messages
 from velan.tools.safety import PermissionLevel, evaluate_tool_call
 from velan.tools.screen_reader import get_cached_screen_element
+from velan.ui.events import emit_ui_event, get_current_ui_bus
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,7 @@ class VelanAgent:
         self.whatsapp_manager = bundle.whatsapp_manager
         self.tool_map = {t.name: t for t in self.tools}
 
+        self._custom_llm = llm
         self.llm: BaseChatModel = llm or ChatOllama(
             base_url=settings.ollama_base_url,
             model=settings.ollama_model,
@@ -148,7 +150,11 @@ class VelanAgent:
             keep_alive=settings.ollama_keep_alive,
             reasoning=settings.ollama_reasoning,
         )
+        self._reasoning_llm: Optional[BaseChatModel] = None
+        self._fast_llm: Optional[BaseChatModel] = None
         self._bound_cache: dict[frozenset[str], Any] = {}
+        self._reasoning_bound_cache: dict[frozenset[str], Any] = {}
+        self._fast_bound_cache: dict[frozenset[str], Any] = {}
         self._current_turn_steps: dict[str, list[dict[str, Any]]] = {}
         self._last_successful_steps: dict[str, list[dict[str, Any]]] = {}
 
@@ -170,11 +176,12 @@ class VelanAgent:
         self._graph = self._build_graph().compile(checkpointer=self._checkpointer)
 
     async def warmup(self) -> None:
-        """Pre-load the Ollama model + static system prompt KV-cache prefix so first turn has minimal TTFT."""
+        """Pre-load the Ollama model + static system prompt KV-cache prefix with 1-token prefill."""
         try:
             facts = await self.sqlite_store.search_facts("", limit=10) if self.sqlite_store._conn is not None else []
             sys_prompt = build_system_prompt(facts=facts, semantic_snippets=None)
-            await self.llm.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content="OK")])
+            runner = self.llm.bind(num_predict=1) if self._custom_llm is None else self.llm
+            await runner.ainvoke([SystemMessage(content=sys_prompt), HumanMessage(content="OK")])
         except Exception as exc:
             logger.debug("Ollama warmup skipped/failed: %s", exc)
 
@@ -194,8 +201,39 @@ class VelanAgent:
         tool_map = self.tool_map
         sqlite_store = self.sqlite_store
         semantic_store = self.semantic_store
-        llm = self.llm
-        bound_cache = self._bound_cache
+
+        def _active_llm_and_cache() -> tuple[BaseChatModel, dict[frozenset[str], Any]]:
+            if self._custom_llm is not None:
+                return self.llm, self._bound_cache
+            ui_bus = get_current_ui_bus()
+            want_reasoning = ui_bus.think_enabled if ui_bus is not None else settings.ollama_reasoning
+            if want_reasoning == settings.ollama_reasoning:
+                return self.llm, self._bound_cache
+            if want_reasoning:
+                if self._reasoning_llm is None:
+                    self._reasoning_llm = ChatOllama(
+                        base_url=settings.ollama_base_url,
+                        model=settings.ollama_model,
+                        temperature=settings.ollama_temperature,
+                        num_ctx=settings.ollama_num_ctx,
+                        num_predict=settings.ollama_reasoning_num_predict,
+                        num_thread=settings.ollama_num_thread,
+                        keep_alive=settings.ollama_keep_alive,
+                        reasoning=True,
+                    )
+                return self._reasoning_llm, self._reasoning_bound_cache
+            if self._fast_llm is None:
+                self._fast_llm = ChatOllama(
+                    base_url=settings.ollama_base_url,
+                    model=settings.ollama_model,
+                    temperature=settings.ollama_temperature,
+                    num_ctx=settings.ollama_num_ctx,
+                    num_predict=settings.ollama_num_predict,
+                    num_thread=settings.ollama_num_thread,
+                    keep_alive=settings.ollama_keep_alive,
+                    reasoning=False,
+                )
+            return self._fast_llm, self._fast_bound_cache
 
         async def _run_llm_with_live_steer(
             sys_prompt: str,
@@ -203,6 +241,7 @@ class VelanAgent:
             tid: str,
         ) -> tuple[AIMessage, list[HumanMessage]]:
             ctrl = get_current_controller()
+            ui_bus = get_current_ui_bus()
             injected_humans: list[HumanMessage] = []
 
             while True:
@@ -215,23 +254,49 @@ class VelanAgent:
                         if tid:
                             await sqlite_store.log_turn(tid, "user", txt)
 
+                active_llm, bound_cache = _active_llm_and_cache()
                 scoped_tools = select_tools_for_messages(local_window, tools)
                 if not scoped_tools:
-                    runner = llm
+                    runner = active_llm
                 else:
                     key = frozenset(t.name for t in scoped_tools)
                     runner = bound_cache.get(key)
                     if runner is None:
-                        runner = llm.bind_tools(scoped_tools)
+                        runner = active_llm.bind_tools(scoped_tools)
                         bound_cache[key] = runner
+
+                if ui_bus is not None:
+                    ui_bus.update_state(status="thinking", detail="Reasoning...")
+                    if scoped_tools:
+                        tool_names = ", ".join(t.name for t in scoped_tools[:6])
+                        ui_bus.publish("thinking_delta", delta=f"[Scope: {tool_names}]\n")
 
                 stream_iter = runner.astream([SystemMessage(content=sys_prompt), *local_window])
                 acc: Optional[AIMessageChunk] = None
                 steered = False
+                thinking_chunks: list[str] = []
+                thinking_active = False
+
+                def _emit_chunk_thinking(ch: AIMessageChunk) -> None:
+                    nonlocal thinking_active
+                    if ui_bus is None:
+                        return
+                    reasoning_piece = (ch.additional_kwargs or {}).get("reasoning_content")
+                    if isinstance(reasoning_piece, str) and reasoning_piece:
+                        if not thinking_active:
+                            thinking_active = True
+                            ui_bus.update_state(status="thinking", detail="Thinking...")
+                        thinking_chunks.append(reasoning_piece)
+                        ui_bus.publish("thinking_delta", delta=reasoning_piece)
+                    elif thinking_active and (ch.content or ch.tool_call_chunks):
+                        ui_bus.publish("thinking_done", text="".join(thinking_chunks))
+                        thinking_active = False
+
                 try:
                     if ctrl is None:
                         async for chunk in stream_iter:
                             await checkpoint_if_active()
+                            _emit_chunk_thinking(chunk)
                             acc = chunk if acc is None else acc + chunk
                     else:
                         steer_task: Optional[asyncio.Task[Any]] = asyncio.create_task(ctrl.wait_for_steer())
@@ -275,6 +340,7 @@ class VelanAgent:
                                     chunk = chunk_task.result()
                                 except StopAsyncIteration:
                                     break
+                                _emit_chunk_thinking(chunk)
                                 acc = chunk if acc is None else acc + chunk
                         finally:
                             if steer_task is not None and not steer_task.done():
@@ -290,6 +356,9 @@ class VelanAgent:
                             await aclose()
                         except Exception:
                             pass
+
+                if ui_bus is not None and thinking_active:
+                    ui_bus.publish("thinking_done", text="".join(thinking_chunks))
 
                 if steered:
                     continue
@@ -443,6 +512,15 @@ class VelanAgent:
                 t_id = tc["id"]
                 t_args = tc.get("args") or {}
                 tool_obj = tool_map[t_name]
+                ui_bus = get_current_ui_bus()
+                if ui_bus is not None:
+                    ui_bus.update_state(status="running_tool", detail=f"Running {t_name}...")
+                    ui_bus.publish(
+                        "action_start",
+                        tool=t_name,
+                        args=dict(t_args),
+                        level=decision.level.value,
+                    )
                 try:
                     result = await tool_obj.ainvoke(t_args)
                     content = str(result)
@@ -457,6 +535,13 @@ class VelanAgent:
                     raise
                 except Exception as exc:
                     content = f"Tool '{t_name}' failed: {exc}"
+                if ui_bus is not None:
+                    ui_bus.publish(
+                        "action_result",
+                        tool=t_name,
+                        result=content[:360],
+                        ok=not content.startswith(("Blocked:", "Could not ", "Tool '", "Failed ")),
+                    )
                 results_by_idx[idx] = ToolMessage(content=content, tool_call_id=t_id, name=t_name)
 
             steered_mid_batch = False
@@ -563,6 +648,7 @@ class VelanAgent:
             self.settings,
             sqlite_store=self.sqlite_store,
             last_turn_steps=self._last_successful_steps.get(tid),
+            whatsapp_manager=self.whatsapp_manager,
         )
         if fast_reply is not None:
             await self.sqlite_store.log_turn(tid, "user", text)
@@ -605,6 +691,9 @@ class VelanAgent:
             await checkpoint_if_active()
             wa_reply = await self._try_whatsapp_pending_choice(text, tid)
             if wa_reply is not None:
+                emit_ui_event("action_start", tool="whatsapp", args={"choice": text}, level="moderate")
+                emit_ui_event("action_result", tool="whatsapp", result=wa_reply[:360], ok=True)
+                emit_ui_event("assistant_message", text=wa_reply)
                 await sentence_queue.put(wa_reply)
                 await sentence_queue.put(None)
                 sentinel_sent = True
@@ -616,9 +705,13 @@ class VelanAgent:
                 self.settings,
                 sqlite_store=self.sqlite_store,
                 last_turn_steps=self._last_successful_steps.get(tid),
+                whatsapp_manager=self.whatsapp_manager,
             )
             if fast_reply is not None:
                 await checkpoint_if_active()
+                emit_ui_event("action_start", tool="fast_path", args={"query": text}, level="safe")
+                emit_ui_event("action_result", tool="fast_path", result=fast_reply[:360], ok=True)
+                emit_ui_event("assistant_message", text=fast_reply)
                 await self.sqlite_store.log_turn(tid, "user", text)
                 await self.sqlite_store.log_turn(tid, "assistant", fast_reply)
                 await sentence_queue.put(fast_reply)
@@ -664,6 +757,11 @@ class VelanAgent:
                     if not piece:
                         continue
 
+                    ui_bus = get_current_ui_bus()
+                    if ui_bus is not None:
+                        ui_bus.update_state(status="speaking", detail="Responding...")
+                        ui_bus.publish("answer_delta", delta=piece)
+
                     buffer += piece
                     parts = _SENTENCE_SPLIT_RE.split(buffer)
                     if len(parts) > 1:
@@ -693,6 +791,7 @@ class VelanAgent:
                 if pending is None:
                     if self._current_turn_steps.get(tid):
                         self._last_successful_steps[tid] = list(self._current_turn_steps[tid])
+                    emit_ui_event("assistant_message", text=reply)
                     leftover = buffer.strip()
                     if leftover:
                         await sentence_queue.put(leftover)
@@ -758,5 +857,6 @@ class VelanAgent:
         await checkpoint_if_active()
         reply, pending = self._extract_reply(result)
         if pending is None:
+            emit_ui_event("assistant_message", text=reply)
             await self.sqlite_store.log_turn(tid, "assistant", reply)
         return reply, pending

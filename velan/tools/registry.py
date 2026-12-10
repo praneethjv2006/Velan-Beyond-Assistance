@@ -110,7 +110,10 @@ def build_tool_bundle(
 ) -> ToolBundle:
     """Create all tools and stateful managers."""
     browser_tools, browser_manager = build_browser_tools(settings, sqlite_store=sqlite_store)
-    messaging_tools, whatsapp_manager = build_messaging_tools(sqlite_store)
+    messaging_tools, whatsapp_manager = build_messaging_tools(
+        sqlite_store,
+        frequent_contacts=settings.frequent_whatsapp_contacts,
+    )
     tools_by_name: dict[str, BaseTool] = {}
     tools = [
         *build_apps_web_tools(settings),

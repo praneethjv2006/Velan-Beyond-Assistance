@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VELAN // Autonomous Neural HUD</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body data-status="starting">
+  <!-- Interactive 3D Particle, Circuit Trace & Hex Matrix Canvas -->
+  <canvas id="hudCanvas" aria-hidden="true"></canvas>
+  <div class="hud-scanline" aria-hidden="true"></div>
+
+  <div class="hud-shell">
+    <!-- Top Holographic Dial Bar (Matching Reference Top Arcs) -->
+    <header class="hud-header">
+      <div class="brand-cluster">
+        <span class="brand-dot" id="connDot"></span>
+        <div class="brand-copy">
+          <div class="brand-title">VELAN <span class="brand-ver">MK-II // HUD</span></div>
+          <div class="brand-sub" id="statusDetail">Initializing neural subsystems...</div>
+        </div>
+      </div>
+
+      <nav class="top-dials" aria-label="Quick Actions and Subsystem Toggles">
+        <button class="dial-btn" data-quick="Open YouTube" title="Launch or focus YouTube">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">▶</span>
+          <span class="dial-label">YOUTUBE</span>
+        </button>
+
+        <button class="dial-btn" data-quick="open whatsapp to send message" title="Open WhatsApp Desktop">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">◈</span>
+          <span class="dial-label">WHATSAPP</span>
+        </button>
+
+        <button class="dial-btn" data-quick="what is on my screen" title="Read active screen">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">⌖</span>
+          <span class="dial-label">SCAN UI</span>
+        </button>
+
+        <button class="dial-btn" data-quick="list routines" title="Show saved fast-path routines">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">⌘</span>
+          <span class="dial-label">ROUTINES</span>
+        </button>
+
+        <button class="dial-btn toggle-chip" id="btnThinkToggle" title="Toggle deep LLM reasoning stream">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">❖</span>
+          <span class="dial-label">THINK: OFF</span>
+        </button>
+
+        <button class="dial-btn toggle-chip active" id="btnTtsToggle" title="Toggle spoken Piper TTS output">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">◉</span>
+          <span class="dial-label">TTS: ON</span>
+        </button>
+
+        <button class="dial-btn toggle-chip active" id="btnWakeToggle" title="Toggle 'velan' wake word requirement">
+          <span class="dial-ring"></span>
+          <span class="dial-glyph">◎</span>
+          <span class="dial-label">WAKE: ON</span>
+        </button>
+      </nav>
+    </header>
+
+    <!-- Main 3-Column Futuristic Cockpit -->
+    <main class="hud-stage">
+      <!-- LEFT RAIL: Circular Calendar Ring + Storage Drives + Audio Gate -->
+      <aside class="rail-left">
+        <div class="hud-card chrono-card">
+          <div class="chrono-ring-wrap">
+            <div class="chrono-ring outer"></div>
+            <div class="chrono-ring inner"></div>
+            <div class="chrono-core">
+              <div class="chrono-month" id="chronoMonth">DEC</div>
+              <div class="chrono-day" id="chronoDay">10</div>
+            </div>
+          </div>
+          <div class="chrono-meta">
+            <div class="chrono-weekday" id="chronoWeekday">THURSDAY</div>
+            <div class="chrono-time" id="chronoClock">00:00:00</div>
+            <div class="chrono-uptime">UPTIME <span id="teleUptime">0h 00m</span></div>
+          </div>
+        </div>
+
+        <div class="hud-card drives-card">
+          <div class="panel-cap">
+            <span>LOCAL STORAGE NODES</span>
+            <span class="cap-tag">SYS-IO</span>
+          </div>
+          <div class="drives-list" id="diskList">
+            <div class="drive-row">
+              <div class="drive-head"><span>C:</span><span>Scanning...</span></div>
+              <div class="drive-bar"><span style="width: 40%"></span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud-card gate-card">
+          <div class="panel-cap">
+            <span>VOICE SECURITY GATE</span>
+            <span class="cap-tag">CAM++</span>
+          </div>
+          <div class="voice-notice-box info" id="voiceNoticeBox">
+            <span class="vn-label">AUDIO GATE</span>
+            <span class="vn-text" id="voiceNoticeText">Waiting for voice or chat input...</span>
+          </div>
+          <div class="status-sub" id="micPill">MIC: LIVE (VOICE + CHAT)</div>
+        </div>
+      </aside>
+
+      <!-- CENTER STAGE: True 3D Gyroscopic Reactor + Controls + Bottom Arc Gauges -->
+      <section class="center-core">
+        <div class="reactor-scene" id="reactorScene">
+          <div class="reactor-3d" id="reactor3D">
+            <!-- 3D Tilted Gyroscopic Orbital Rings -->
+            <div class="gyro-ring gyro-1"></div>
+            <div class="gyro-ring gyro-2"></div>
+            <div class="gyro-ring gyro-3"></div>
+
+            <!-- Flat HUD Tick & Segmented Rings -->
+            <div class="hud-reticle reticle-outer"></div>
+            <div class="hud-reticle reticle-ticks"></div>
+            <div class="hud-reticle reticle-mid"></div>
+
+            <!-- Central Luminous Core -->
+            <div class="orb-core" id="orbCore">
+              <div class="orb-pulse-halo"></div>
+              <div class="orb-state-label" id="orbStateText">STARTING</div>
+              <div class="orb-bars" id="orbBars">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Execution Status & Control Console -->
+        <div class="core-console">
+          <div class="status-ribbon">
+            <span class="status-key">CORE STATUS</span>
+            <span class="status-value" id="statusBadge">STARTING</span>
+          </div>
+
+          <div class="mode-switcher" role="group" aria-label="Input Mode">
+            <button class="mode-btn active" data-mode="both" id="modeBothBtn" title="Accept both voice and typed chat inputs">VOICE + CHAT</button>
+            <button class="mode-btn" data-mode="chat" id="modeChatBtn" title="Mute mic and use typed chat only">CHAT ONLY</button>
+            <button class="mode-btn" data-mode="voice" id="modeVoiceBtn" title="Voice primary mode">VOICE</button>
+          </div>
+
+          <div class="control-deck">
+            <button class="ctrl-btn btn-start" id="btnStart" title="Start / Activate listening (or send drafted chat)">
+              <span class="ctrl-icon">&#9654;</span>
+              <span>START</span>
+            </button>
+            <button class="ctrl-btn btn-pause" id="btnPause" title="Pause execution & speech ('pause' / 'wait')">
+              <span class="ctrl-icon">&#10074;&#10074;</span>
+              <span>PAUSE</span>
+            </button>
+            <button class="ctrl-btn btn-continue" id="btnContinue" title="Continue paused operation ('continue')">
+              <span class="ctrl-icon">&#8635;</span>
+              <span>CONTINUE</span>
+            </button>
+            <button class="ctrl-btn btn-stop" id="btnStop" title="Stop & abort active operation ('stop')">
+              <span class="ctrl-icon">&#9632;</span>
+              <span>STOP</span>
+            </button>
+          </div>
+
+          <!-- Inline Destructive Authorization Banner -->
+          <div class="confirm-card hidden" id="confirmCard">
+            <div class="confirm-title">AUTHORIZATION REQUIRED</div>
+            <div class="confirm-text" id="confirmPrompt">Confirm action?</div>
+            <div class="confirm-actions">
+              <button class="confirm-yes" id="btnConfirmYes">APPROVE (YES)</button>
+              <button class="confirm-no" id="btnConfirmNo">DENY (NO)</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Circular Telemetry Gauges (Matching Reference Bottom Bar) -->
+        <div class="bottom-gauges">
+          <div class="gauge-item">
+            <svg class="gauge-svg" viewBox="0 0 80 80">
+              <circle class="g-track" cx="40" cy="40" r="32"></circle>
+              <circle class="g-fill" id="ramArc" cx="40" cy="40" r="32"></circle>
+            </svg>
+            <div class="gauge-val" id="teleRam">--%</div>
+            <div class="gauge-lbl">MEM</div>
+          </div>
+
+          <div class="gauge-item">
+            <svg class="gauge-svg" viewBox="0 0 80 80">
+              <circle class="g-track" cx="40" cy="40" r="32"></circle>
+              <circle class="g-fill" id="cpuArc" cx="40" cy="40" r="32"></circle>
+            </svg>
+            <div class="gauge-val" id="teleCpu">--%</div>
+            <div class="gauge-lbl">CPU</div>
+          </div>
+
+          <div class="gauge-item">
+            <svg class="gauge-svg" viewBox="0 0 80 80">
+              <circle class="g-track" cx="40" cy="40" r="32"></circle>
+              <circle class="g-fill" id="batArc" cx="40" cy="40" r="32"></circle>
+            </svg>
+            <div class="gauge-val" id="teleBat">--</div>
+            <div class="gauge-lbl">PWR</div>
+          </div>
+
+          <div class="gauge-item">
+            <svg class="gauge-svg" viewBox="0 0 80 80">
+              <circle class="g-track" cx="40" cy="40" r="32"></circle>
+              <circle class="g-fill g-session" id="sessionArc" cx="40" cy="40" r="32"></circle>
+            </svg>
+            <div class="gauge-val" id="sessionTimer">00:00</div>
+            <div class="gauge-lbl">SESSION</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT RAIL: Bracketed Chat-Like Neural Stream & Cognitive Feed -->
+      <section class="rail-right stream-pane hud-card">
+        <div class="stream-header">
+          <span>NEURAL CHAT &amp; THINKING STREAM</span>
+          <div class="stream-header-right">
+            <span class="input-mode-tag" id="headerModeTag">INPUT: VOICE + CHAT</span>
+            <button class="clear-btn" id="btnClearFeed" title="Clear visible feed">CLEAR</button>
+          </div>
+        </div>
+
+        <div class="feed-scroll" id="feedScroll">
+          <div class="welcome-card" id="welcomeCard">
+            <div class="welcome-title">NEURAL LINK STANDBY</div>
+            <p>Speak <strong>"Velan..."</strong> or type below. Previous conversations load here automatically alongside live thinking, tool actions, and responses.</p>
+          </div>
+        </div>
+
+        <form class="command-bar" id="commandForm">
+          <input
+            type="text"
+            id="commandInput"
+            placeholder="Transmit chat command or ask anything... (Enter)"
+            autocomplete="off"
+          />
+          <button type="submit" class="send-btn" id="btnSend">TRANSMIT</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

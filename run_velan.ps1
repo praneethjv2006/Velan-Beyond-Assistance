@@ -1,10 +1,11 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [ValidateSet("voice", "text")]
+    [ValidateSet("voice", "text", "ui")]
     [Alias("InputMode", "InputType")]
     [string]$Mode = "voice",
     [switch]$Voice,
     [switch]$Text,
+    [switch]$UI,
     [switch]$NoWakeWord,
     [switch]$NoSpeakerVerify,
     [switch]$NoTTS,
@@ -15,8 +16,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-if ($Voice -and $Text) {
-    throw "Cannot specify both -Voice and -Text at the same time."
+if ((@($Voice, $Text, $UI) | Where-Object { $_ }).Count -gt 1) {
+    throw "Cannot specify more than one of -Voice, -Text, and -UI at the same time."
 }
 
 $SelectedMode = $Mode
@@ -32,6 +33,11 @@ if ($Voice) {
         throw "Conflicting arguments: -Mode '$Mode' and -Text cannot be combined."
     }
     $SelectedMode = "text"
+} elseif ($UI) {
+    if ($ModeExplicit -and $Mode -ne "ui") {
+        throw "Conflicting arguments: -Mode '$Mode' and -UI cannot be combined."
+    }
+    $SelectedMode = "ui"
 }
 
 $ForwardedArgs = @()
@@ -52,10 +58,14 @@ if ($ExtraArgs) {
             $SelectedMode = "text"
             continue
         }
+        if ($lower -in @("ui", "--ui")) {
+            $SelectedMode = "ui"
+            continue
+        }
         if ($lower -eq "--mode" -and ($i + 1) -lt $ExtraArgs.Count) {
             $nextMode = $ExtraArgs[$i + 1].ToLowerInvariant()
-            if ($nextMode -notin @("voice", "text")) {
-                throw "Invalid --mode value '$($ExtraArgs[$i + 1])'. Expected 'voice' or 'text'."
+            if ($nextMode -notin @("voice", "text", "ui")) {
+                throw "Invalid --mode value '$($ExtraArgs[$i + 1])'. Expected 'voice', 'text', or 'ui'."
             }
             $SelectedMode = $nextMode
             $skipNext = $true

@@ -69,11 +69,192 @@ class PendingWhatsAppSelection:
     candidates: list[WhatsAppCandidate]
 
 
+DEFAULT_FREQUENT_CONTACTS: tuple[str, ...] = (
+    "Manasa",
+    "Maruthi",
+    "Chill Vibes Club",
+    "Rohit",
+    "Prathvik",
+    "Gowtham",
+    "Akash",
+    "Viswateja",
+    "Suhasini",
+)
+
+# Common English STT (Moonshine / Whisper) phonetic mishearings for frequent Indian contacts & groups
+_FREQUENT_CONTACT_ALIASES: dict[str, str] = {
+    # Manasa
+    "manasa": "Manasa",
+    "mariassa": "Manasa",
+    "marisa": "Manasa",
+    "marissa": "Manasa",
+    "manasah": "Manasa",
+    "manasha": "Manasa",
+    "monasa": "Manasa",
+    "monassa": "Manasa",
+    "maansa": "Manasa",
+    "manassa": "Manasa",
+    "minasa": "Manasa",
+    "manas": "Manasa",
+    # Maruthi
+    "maruthi": "Maruthi",
+    "maruti": "Maruthi",
+    "marooti": "Maruthi",
+    "maruthee": "Maruthi",
+    "marudi": "Maruthi",
+    "marudy": "Maruthi",
+    "marathi": "Maruthi",
+    "maruthy": "Maruthi",
+    "maruthe": "Maruthi",
+    # Chill Vibes Club
+    "chill vibes club": "Chill Vibes Club",
+    "chill vibe club": "Chill Vibes Club",
+    "chill vibes": "Chill Vibes Club",
+    "chillvibes club": "Chill Vibes Club",
+    "chill wives club": "Chill Vibes Club",
+    "chill wife club": "Chill Vibes Club",
+    "chillwise club": "Chill Vibes Club",
+    "chill vibes clap": "Chill Vibes Club",
+    "chill vibe": "Chill Vibes Club",
+    # Rohit
+    "rohit": "Rohit",
+    "roheet": "Rohit",
+    "rowhit": "Rohit",
+    "rohith": "Rohit",
+    "rohet": "Rohit",
+    "royt": "Rohit",
+    # Prathvik
+    "prathvik": "Prathvik",
+    "prathik": "Prathvik",
+    "pratik": "Prathvik",
+    "prathwik": "Prathvik",
+    "pratvik": "Prathvik",
+    "prateek": "Prathvik",
+    "prathweek": "Prathvik",
+    "prathveek": "Prathvik",
+    "pradvik": "Prathvik",
+    "prathvi": "Prathvik",
+    # Gowtham
+    "gowtham": "Gowtham",
+    "gautam": "Gowtham",
+    "goutham": "Gowtham",
+    "gowtam": "Gowtham",
+    "gautham": "Gowtham",
+    "gotam": "Gowtham",
+    "gowthum": "Gowtham",
+    "gaudam": "Gowtham",
+    # Akash
+    "akash": "Akash",
+    "aakash": "Akash",
+    "akask": "Akash",
+    "akhash": "Akash",
+    "akosh": "Akash",
+    "akas": "Akash",
+    "akashh": "Akash",
+    # Viswateja
+    "viswateja": "Viswateja",
+    "vishwateja": "Viswateja",
+    "viswa teja": "Viswateja",
+    "vishwa teja": "Viswateja",
+    "viswatej": "Viswateja",
+    "vishwatej": "Viswateja",
+    "vishva teja": "Viswateja",
+    "visva teja": "Viswateja",
+    "viswa taja": "Viswateja",
+    "bishwateja": "Viswateja",
+    # Suhasini
+    "suhasini": "Suhasini",
+    "suhasni": "Suhasini",
+    "suhashini": "Suhasini",
+    "sohasini": "Suhasini",
+    "suhasinee": "Suhasini",
+    "suhaseeni": "Suhasini",
+    "suhasani": "Suhasini",
+    "suhaseni": "Suhasini",
+}
+
+_PRESERVE_EXACT_NON_ALIASES = frozenset({"manasar", "manish", "mom", "dad"})
+
+
+def _consonant_skeleton(text: str) -> str:
+    """Reduce a name to normalized consonant skeleton for phonetic STT matching."""
+    low = re.sub(r"[^a-z]", "", text.lower())
+    low = low.replace("ph", "f").replace("gh", "g").replace("kh", "k").replace("th", "t").replace("sh", "s").replace("bh", "b").replace("dh", "d").replace("w", "v").replace("q", "k").replace("c", "k").replace("z", "s")
+    low = re.sub(r"(.)\1+", r"\1", low)
+    skeleton = re.sub(r"[aeiouyh]", "", low)
+    return skeleton or low
+
+
+def normalize_whatsapp_recipient(
+    raw_recipient: str,
+    known_contacts: Optional[Iterable[str]] = None,
+) -> str:
+    """Resolve STT phonetic misspellings (e.g. 'mariassa' -> 'Manasa') to canonical WhatsApp contacts."""
+    cleaned = re.sub(r"\s+", " ", (raw_recipient or "").strip()).strip("\"'.,!?")
+    if not cleaned:
+        return cleaned
+    norm = re.sub(r"[^\w\s]", "", cleaned.lower()).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    if not norm or norm in _PRESERVE_EXACT_NON_ALIASES:
+        return cleaned
+
+    if norm in _FREQUENT_CONTACT_ALIASES:
+        return _FREQUENT_CONTACT_ALIASES[norm]
+
+    candidates: list[str] = list(dict.fromkeys([*(known_contacts or DEFAULT_FREQUENT_CONTACTS)]))
+    for contact in candidates:
+        c_norm = re.sub(r"[^\w\s]", "", contact.lower()).strip()
+        if norm == c_norm:
+            return contact
+
+    if _extract_phone_digits(cleaned) is not None or len(norm) < 4:
+        return cleaned
+
+    in_skel = _consonant_skeleton(norm)
+    best_contact: Optional[str] = None
+    best_score = 0.0
+    for contact in candidates:
+        c_low = re.sub(r"[^\w\s]", "", contact.lower()).strip()
+        if not c_low or abs(len(c_low) - len(norm)) > 5:
+            continue
+        char_sim = SequenceMatcher(None, norm, c_low).ratio()
+        skel_sim = SequenceMatcher(None, in_skel, _consonant_skeleton(c_low)).ratio()
+        score = max(char_sim, (char_sim * 0.55) + (skel_sim * 0.45))
+        if norm[0] == c_low[0] and score >= 0.72:
+            score += 0.05
+        if score > best_score:
+            best_score = score
+            best_contact = contact
+
+    if best_contact is not None and best_score >= 0.78:
+        return best_contact
+    return cleaned
+
+
 class WhatsAppSessionManager:
     """Tracks pending WhatsApp contact disambiguation across voice/text turns."""
 
     def __init__(self) -> None:
         self.pending: Optional[PendingWhatsAppSelection] = None
+        self.last_recipient: Optional[str] = None
+        self.last_phone: Optional[str] = None
+
+    def record_last_recipient(self, recipient: str, phone: Optional[str] = None) -> None:
+        clean = (recipient or "").strip()
+        if clean:
+            self.last_recipient = clean
+            if phone:
+                self.last_phone = phone
+
+    def resolve_follow_up_recipient(self, recipient: str) -> str:
+        raw = (recipient or "").strip()
+        low = re.sub(r"[^\w\s]", "", raw.lower()).strip()
+        if (
+            not low
+            or low in {"same", "same person", "same contact", "him", "her", "them", "that person", "that contact", "previous", "last person", "last contact"}
+        ) and self.last_recipient:
+            return self.last_recipient
+        return raw
 
     def has_pending(self) -> bool:
         return self.pending is not None and len(self.pending.candidates) > 0
@@ -132,17 +313,27 @@ class WhatsAppSessionManager:
 
         best_cand: Optional[WhatsAppCandidate] = None
         best_sim = 0.0
+        corrected_stripped = normalize_whatsapp_recipient(
+            stripped, [c.name for c in candidates]
+        ).lower()
         for cand in candidates:
             clow = cand.name.lower()
-            if stripped == clow:
+            if stripped == clow or corrected_stripped == clow:
                 return "selected", cand
             if stripped in clow or clow in stripped:
                 sim = 0.90
             else:
-                sim = SequenceMatcher(None, stripped, clow).ratio()
+                sim = max(
+                    SequenceMatcher(None, stripped, clow).ratio(),
+                    SequenceMatcher(None, corrected_stripped, clow).ratio(),
+                )
                 # Also compare against first word of contact name (e.g. "Manasa" vs "Manasa Office")
                 first_tok = clow.split()[0] if clow.split() else clow
-                sim = max(sim, SequenceMatcher(None, stripped, first_tok).ratio())
+                sim = max(
+                    sim,
+                    SequenceMatcher(None, stripped, first_tok).ratio(),
+                    SequenceMatcher(None, corrected_stripped, first_tok).ratio(),
+                )
             if sim > best_sim:
                 best_sim = sim
                 best_cand = cand
@@ -157,13 +348,25 @@ class WhatsAppSessionManager:
         assert self.pending is not None
         pending = self.pending
         self.pending = None
-        return await asyncio.to_thread(
-            _complete_whatsapp_candidate_sync,
-            candidate,
-            pending.query,
-            pending.message,
-            pending.send,
-        )
+        if candidate.center_x is None or candidate.center_y is None:
+            res = await asyncio.to_thread(
+                _send_whatsapp_sync,
+                candidate.name,
+                pending.message,
+                pending.send,
+                self.last_phone,
+            )
+        else:
+            res = await asyncio.to_thread(
+                _complete_whatsapp_candidate_sync,
+                candidate,
+                pending.query,
+                pending.message,
+                pending.send,
+            )
+        if not res.startswith(("No ", "Searched for", "Launched WhatsApp", "WhatsApp ", "Could not ")):
+            self.record_last_recipient(candidate.name, self.last_phone)
+        return res
 
 
 def _extract_phone_digits(recipient: str) -> Optional[str]:
@@ -704,9 +907,11 @@ def _send_whatsapp_sync(
 
 def build_messaging_tools(
     sqlite_store: Optional[SQLiteMemoryStore] = None,
+    frequent_contacts: Optional[Iterable[str]] = None,
 ) -> tuple[list[BaseTool], WhatsAppSessionManager]:
     """Create messaging automation tools and pending-selection manager."""
     wa_manager = WhatsAppSessionManager()
+    contact_roster: tuple[str, ...] = tuple(frequent_contacts or DEFAULT_FREQUENT_CONTACTS)
 
     @tool
     async def send_whatsapp_message(
@@ -715,7 +920,7 @@ def build_messaging_tools(
         send: bool = False,
         selection: Optional[str] = None,
     ) -> str:
-        """Open WhatsApp Desktop, find recipient (name, SQLite contact, phone, or pending selection like 'first'/'second'), and type/send message. Set send=True only if the user explicitly asked to send."""
+        """Open WhatsApp Desktop, find recipient (name, SQLite contact, phone, 'same person'/'him'/'her', or pending selection), and type/send message. Set send=True only if the user explicitly asked to send."""
         if selection and wa_manager.has_pending():
             kind, cand = wa_manager.resolve_user_choice(selection)
             if kind == "selected" and cand is not None:
@@ -724,20 +929,30 @@ def build_messaging_tools(
                 wa_manager.clear()
                 return "Cancelled the WhatsApp message."
         if wa_manager.has_pending():
-            kind, cand = wa_manager.resolve_user_choice(recipient)
-            if kind == "selected" and cand is not None:
-                return await wa_manager.complete_pending_choice(cand)
+            assert wa_manager.pending is not None
+            if message and message.strip() and message.strip() != wa_manager.pending.message:
+                wa_manager.clear()
+            else:
+                kind, cand = wa_manager.resolve_user_choice(recipient)
+                if kind == "selected" and cand is not None:
+                    return await wa_manager.complete_pending_choice(cand)
 
-        resolved_phone = await _lookup_saved_contact_phone(sqlite_store, recipient)
+        resolved_target = wa_manager.resolve_follow_up_recipient(recipient)
+        resolved_target = normalize_whatsapp_recipient(resolved_target, contact_roster)
+        resolved_phone = await _lookup_saved_contact_phone(sqlite_store, resolved_target)
         if resolved_phone is not None:
-            return await asyncio.to_thread(_send_whatsapp_sync, recipient, message, send, resolved_phone)
-        return await asyncio.to_thread(
-            _send_whatsapp_sync,
-            recipient,
-            message,
-            send,
-            None,
-            wa_manager,
-        )
+            res = await asyncio.to_thread(_send_whatsapp_sync, resolved_target, message, send, resolved_phone)
+        else:
+            res = await asyncio.to_thread(
+                _send_whatsapp_sync,
+                resolved_target,
+                message,
+                send,
+                None,
+                wa_manager,
+            )
+        if not res.startswith(("No exact match", "Searched for", "Launched WhatsApp", "WhatsApp ", "Could not ")):
+            wa_manager.record_last_recipient(resolved_target, resolved_phone)
+        return res
 
     return [send_whatsapp_message], wa_manager

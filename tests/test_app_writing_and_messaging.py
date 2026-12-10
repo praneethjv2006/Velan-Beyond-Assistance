@@ -381,3 +381,62 @@ def test_whatsapp_top2_candidates_and_choice_resolution(tmp_path: Path, monkeypa
         await agent.close()
 
     asyncio.run(_run())
+
+
+def test_frequent_whatsapp_contacts_phonetic_normalization(tmp_path: Path, monkeypatch) -> None:
+    from velan.agent.fast_path import try_fast_path
+    from velan.tools import messaging
+    from velan.tools.messaging import normalize_whatsapp_recipient
+    from velan.tools.registry import build_tool_bundle
+
+    # All 9 frequent contacts resolve accurately from common STT misspellings
+    assert normalize_whatsapp_recipient("mariassa") == "Manasa"
+    assert normalize_whatsapp_recipient("marisa") == "Manasa"
+    assert normalize_whatsapp_recipient("maruti") == "Maruthi"
+    assert normalize_whatsapp_recipient("chill vibe club") == "Chill Vibes Club"
+    assert normalize_whatsapp_recipient("roheet") == "Rohit"
+    assert normalize_whatsapp_recipient("pratik") == "Prathvik"
+    assert normalize_whatsapp_recipient("gautam") == "Gowtham"
+    assert normalize_whatsapp_recipient("aakash") == "Akash"
+    assert normalize_whatsapp_recipient("vishwa teja") == "Viswateja"
+    assert normalize_whatsapp_recipient("suhasni") == "Suhasini"
+    # Unrelated names stay intact
+    assert normalize_whatsapp_recipient("Mom") == "Mom"
+    assert normalize_whatsapp_recipient("Kiran") == "Kiran"
+
+    captured: list[tuple[str, str, bool]] = []
+
+    def _fake_wa_sync(recipient: str, message: str, send: bool, resolved_phone=None, session_manager=None) -> str:
+        captured.append((recipient, message, send))
+        return f"Drafted '{message}' for {recipient}."
+
+    monkeypatch.setattr(messaging, "_send_whatsapp_sync", _fake_wa_sync)
+
+    settings = VelanSettings(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs")
+    sqlite_store = SQLiteMemoryStore(tmp_path / "freq.db")
+    bundle = build_tool_bundle(settings, sqlite_store, SemanticMemoryStore(tmp_path / "c", enabled=False))
+    tmap = {t.name: t for t in bundle.tools}
+    wa_mgr = bundle.whatsapp_manager
+
+    async def _run() -> None:
+        res = await try_fast_path(
+            "open whatsapp and send hello to mariassa",
+            tmap,
+            settings,
+            whatsapp_manager=wa_mgr,
+        )
+        assert res is not None and "Manasa" in res
+        assert captured[-1] == ("Manasa", "hello", False)
+        assert wa_mgr.last_recipient == "Manasa"
+
+        res_follow = await try_fast_path(
+            "send another message on my way",
+            tmap,
+            settings,
+            whatsapp_manager=wa_mgr,
+        )
+        assert res_follow is not None and "Manasa" in res_follow
+        assert captured[-1] == ("Manasa", "on my way", False)
+        await sqlite_store.close()
+
+    asyncio.run(_run())

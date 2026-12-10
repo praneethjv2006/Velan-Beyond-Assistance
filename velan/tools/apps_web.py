@@ -10,11 +10,12 @@ import subprocess
 import time
 import webbrowser
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Optional
 from urllib.parse import quote_plus
 
 import httpx
 import psutil
+import pyautogui
 import pygetwindow as gw
 import win32process
 from langchain_core.tools import BaseTool, tool
@@ -263,6 +264,130 @@ def _close_app_sync(app_name: str, settings: VelanSettings) -> str:
     return f"Closed {len(terminated)} process(es) matching '{app_name}'."
 
 
+_LAST_YOUTUBE_STATE: dict[str, Any] = {
+    "active": False,
+    "last_query": "",
+}
+
+_YT_CHROME_SKIP_WORDS = frozenset(
+    {
+        "search",
+        "home",
+        "shorts",
+        "subscriptions",
+        "library",
+        "you",
+        "history",
+        "youtube",
+        "play",
+        "pause",
+        "mute",
+        "skip",
+        "next",
+        "previous",
+        "fullscreen",
+        "settings",
+        "sign in",
+    }
+)
+
+
+def is_youtube_session_active() -> bool:
+    """Return True if Velan previously opened YouTube or the active window is YouTube."""
+    if _LAST_YOUTUBE_STATE.get("active"):
+        return True
+    try:
+        active = gw.getActiveWindow()
+        if active and "youtube" in (active.title or "").lower():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _find_youtube_window_sync() -> Any | None:
+    """Locate an open browser window showing YouTube."""
+    try:
+        active = gw.getActiveWindow()
+        if active and "youtube" in (active.title or "").lower():
+            return active
+        for win in gw.getAllWindows():
+            if "youtube" in (win.title or "").lower():
+                return win
+    except Exception:
+        pass
+    return None
+
+
+def _navigate_same_youtube_tab_sync(target_url: str) -> bool:
+    """Focus the existing YouTube browser window and navigate the same active tab via Ctrl+L."""
+    win = _find_youtube_window_sync()
+    if win is None:
+        return False
+    sync_checkpoint_if_active()
+    try:
+        if getattr(win, "isMinimized", False):
+            win.restore()
+        win.activate()
+    except Exception:
+        pass
+    time.sleep(0.08)
+
+    from velan.tools.desktop_control import _paste_text_preserving_clipboard
+
+    pyautogui.hotkey("ctrl", "l")
+    time.sleep(0.06)
+    _paste_text_preserving_clipboard(target_url)
+    pyautogui.press("enter")
+    return True
+
+
+async def _try_click_youtube_recommendation(query: str, settings: VelanSettings) -> Optional[str]:
+    """If a matching video/recommendation is already visible on the active YouTube page, click it directly."""
+    win = await asyncio.to_thread(_find_youtube_window_sync)
+    if win is None:
+        return None
+    words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) >= 2]
+    if not words:
+        return None
+
+    try:
+        await asyncio.to_thread(lambda: (win.restore() if getattr(win, "isMinimized", False) else None, win.activate()))
+        await asyncio.sleep(0.08)
+        from velan.tools.screen_reader import click_screen_element, extract_screen_snapshot
+
+        snapshot = await extract_screen_snapshot(settings)
+    except Exception:
+        return None
+
+    if "youtube" not in (snapshot.window_title or "").lower():
+        return None
+
+    best_el = None
+    best_score = 0.0
+    for el in snapshot.elements:
+        lbl = (el.label or "").strip()
+        lbl_low = lbl.lower()
+        if not lbl or lbl_low in _YT_CHROME_SKIP_WORDS or len(lbl_low) < 4:
+            continue
+        lbl_words = set(re.findall(r"[a-z0-9]+", lbl_low))
+        hits = sum(1 for w in words if w in lbl_words or w in lbl_low)
+        ratio = hits / len(words)
+        if ratio >= 0.8 and ratio > best_score:
+            best_score = ratio
+            best_el = el
+
+    if best_el is None:
+        return None
+
+    res = await click_screen_element(settings, element_id=best_el.element_id, action="click")
+    if res.startswith("Clicked "):
+        _LAST_YOUTUBE_STATE["active"] = True
+        _LAST_YOUTUBE_STATE["last_query"] = query
+        return f"Clicked recommendation '{best_el.label}' in the current YouTube page."
+    return None
+
+
 async def _find_first_youtube_video_url(query: str) -> str | None:
     search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
     try:
@@ -302,6 +427,8 @@ def build_apps_web_tools(settings: VelanSettings) -> list[BaseTool]:
         if target is None:
             target = validate_http_url(url_or_name)
         await asyncio.to_thread(webbrowser.open, target)
+        if "youtube.com" in target.lower():
+            _LAST_YOUTUBE_STATE["active"] = True
         return f"Opened {target} in your browser."
 
     @tool
@@ -313,15 +440,33 @@ def build_apps_web_tools(settings: VelanSettings) -> list[BaseTool]:
 
     @tool
     async def search_youtube(query: str, play_first: bool = True) -> str:
-        """Search YouTube for a song or video. If play_first is True, opens and plays the top video result."""
+        """Search YouTube for a song or video. Reuses the same YouTube tab/page recommendations when YouTube is already open."""
         cleaned = query.strip()
+        same_tab_eligible = is_youtube_session_active()
+
+        if play_first and same_tab_eligible:
+            clicked = await _try_click_youtube_recommendation(cleaned, settings)
+            if clicked is not None:
+                return clicked
+
+        target_url: Optional[str] = None
         if play_first:
-            video_url = await _find_first_youtube_video_url(cleaned)
-            if video_url:
-                await asyncio.to_thread(webbrowser.open, video_url)
-                return f"Playing top YouTube result for '{cleaned}'."
-        search_url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
-        await asyncio.to_thread(webbrowser.open, search_url)
+            target_url = await _find_first_youtube_video_url(cleaned)
+        if not target_url:
+            target_url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+
+        if same_tab_eligible and await asyncio.to_thread(_navigate_same_youtube_tab_sync, target_url):
+            _LAST_YOUTUBE_STATE["active"] = True
+            _LAST_YOUTUBE_STATE["last_query"] = cleaned
+            if play_first and "watch?v=" in target_url:
+                return f"Playing '{cleaned}' in the same YouTube tab."
+            return f"Searched YouTube for '{cleaned}' in the same tab."
+
+        await asyncio.to_thread(webbrowser.open, target_url)
+        _LAST_YOUTUBE_STATE["active"] = True
+        _LAST_YOUTUBE_STATE["last_query"] = cleaned
+        if play_first and "watch?v=" in target_url:
+            return f"Playing top YouTube result for '{cleaned}'."
         return f"Opened YouTube search results for '{cleaned}'."
 
     return [

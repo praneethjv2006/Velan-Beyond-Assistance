@@ -33,6 +33,7 @@ Velan is a local, privacy-focused Windows AI assistant. It listens to your voice
 - **Screen Reader & Click-by-ID (`read_screen`, `screen_click`):** Reads your active window (VS Code currently opened file, tabs, expanded/collapsed folders, icons, errors, or YouTube video titles) and clicks/opens visible items directly without spawning duplicate windows.
 - **Project/Folder Finder & File Summarizer (`find_path`, `open_local_path`, `read_text_file`):** Searches local drives for project/folder names (e.g., `"Open Projects folder in a new VS Code window"`), opens files, and reads/summarizes named files or `"current"` open editor files in plain English.
 - **User-Trained Multi-Step Fast Path (`save_routine`, `list_routines`, `delete_routine`):** Run any multi-step task once and say `"save that as study mode"` (or teach directly with `"when I say ..."`). Saying `"study mode"` or `"start study mode"` later replays all validated steps in < 1 second with **zero LLM calls** (use `/routines` in text mode to inspect).
+- **Standalone J.A.R.V.I.S. Desktop HUD App (`--ui`, `velan/ui/`):** Opens a native Windows desktop app (`pywebview` + Edge WebView2, zero browser window) with a custom taskbar & system-tray icon, live GPT-style LLM thinking process stream, real-time tool action cards, and synchronized **Start / Pause / Continue / Stop** buttons (clickable or voice-controlled).
 - **Proactive Background Alerts & Timers (`execution.py`, `main.py`):** Supports instant zero-LLM timers (`"set a timer for 5 minutes"`, `"remind me in 30 seconds to..."`, `"list timers"`, `"cancel timer"`) plus lightweight background monitoring that notifies you automatically when a timer expires, battery drops below `15%` (unplugged), or a browser/large download completes in `Downloads`.
 - **WhatsApp Top-2 Matching:** When sending a WhatsApp message, if a contact name is ambiguous, Velan reads out the top 1–2 matches and lets you pick `"first"`, `"second"`, or the contact name before confirming send.
 - **Google AI Mode + Backup Search:** Uses Google AI Mode (including follow-ups) for live questions, with automatic parallel fallback to regular web search and page extraction if blocked or unavailable.
@@ -68,6 +69,19 @@ Velan is a local, privacy-focused Windows AI assistant. It listens to your voice
 ## How to Run (and What Each Command Means)
 
 Run all commands from `D:\Velan`:
+
+- **Native Desktop HUD App (J.A.R.V.I.S. Interface + Taskbar Icon):**
+  ```powershell
+  .\run_velan.ps1 -UI
+  # or: C:\Users\1pran\AppData\Local\Programs\Python\Python312\pythonw.exe D:\Velan\launch_velan_hud.pyw
+  ```
+  *Opens Velan as a standalone native desktop app (no browser or terminal window) with live thinking, tool badges, tray menu, and Start / Pause / Continue / Stop controls.*
+
+- **Install Windows Taskbar / Desktop Icon Shortcut (One Time):**
+  ```powershell
+  .\install_velan_shortcut.ps1
+  ```
+  *Creates a `Velan AI` shortcut with its custom glowing icon on your Desktop and Start Menu — right-click it → **Show more options → Pin to taskbar**.*
 
 - **Standard Voice Mode (default):**
   ```powershell
@@ -177,6 +191,7 @@ D:\Velan\
 │   ├── tts\                       # Streaming Piper TTS playback
 │   ├── memory\                    # SQLite facts, routines & optional ChromaDB
 │   ├── tools\                     # Safety policy, apps, desktop, screen reader, routines, WhatsApp, web & AI Mode
+│   ├── ui\                        # FastAPI/WebSocket bridge, pywebview native desktop app, J.A.R.V.I.S. HUD assets
 │   └── agent\                     # LangGraph agent, fast-path, prompts, execution control
 ├── tests\                         # Pytest unit & integration tests
 ├── piper\voices\                  # Piper voice models (.onnx + .json)
@@ -185,5 +200,7 @@ D:\Velan\
 ├── logs\                          # Runtime logs (auto-created)
 ├── requirements.txt
 ├── .env.example
+├── launch_velan_hud.pyw           # Windowless native desktop HUD launcher
+├── install_velan_shortcut.ps1     # Creates Desktop/Start Menu shortcut for Taskbar pin
 └── run_velan.ps1                  # PowerShell launcher script
 ```

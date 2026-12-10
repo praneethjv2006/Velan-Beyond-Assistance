@@ -33,6 +33,7 @@ from velan.memory.semantic_store import SemanticMemoryStore
 from velan.memory.sqlite_store import SQLiteMemoryStore
 from velan.stt.whisper_stt import WhisperSTT
 from velan.tts.piper_tts import PiperTTS
+from velan.ui.events import UIEventBus, use_ui_bus
 from velan.voice.speaker_verifier import SpeakerVerifier
 
 console = Console()
@@ -449,6 +450,9 @@ async def run_text_loop(
                     pass
 
 
+_CHAT_INPUT_PREFIX = "__VELAN_CHAT__::"
+
+
 async def run_voice_loop(
     settings: VelanSettings,
     agent: VelanAgent,
@@ -457,9 +461,17 @@ async def run_voice_loop(
     listener: VoiceListener,
     thread_id: str,
     verifier: Optional[SpeakerVerifier] = None,
+    ui_bus: Optional[UIEventBus] = None,
+    external_exit: Optional[asyncio.Event] = None,
 ) -> None:
     """Continuous hands-free voice loop with background listening during operations (pause/continue/stop)."""
-    await listener.start()
+    mic_available = True
+    try:
+        await listener.start()
+    except Exception as exc:
+        mic_available = False
+        logging.warning("Microphone unavailable (%s); continuing in chat mode.", exc)
+
     wake_hint = (
         f"Say '{settings.wake_word}' to talk."
         if settings.wake_word_enabled
@@ -469,7 +481,24 @@ async def run_voice_loop(
         f"[green]Voice mode active.[/green] {wake_hint} "
         "Say 'pause'/'wait', 'continue', or 'stop' anytime. Press Ctrl+C to exit."
     )
-    await _speak(tts, listener, "Velan online. Ready when you are.")
+    if ui_bus is not None:
+        ui_bus.bind_loop(asyncio.get_running_loop())
+        if hasattr(agent, "sqlite_store") and agent.sqlite_store is not None:
+            try:
+                past_turns = await agent.sqlite_store.get_recent_turns(thread_id, limit=50)
+                ui_bus.seed_history(past_turns)
+            except Exception as exc:
+                logging.debug("Failed seeding HUD history: %s", exc)
+        ui_bus.update_state(
+            status="listening" if mic_available else "idle",
+            detail="Velan online. Ready when you are." if mic_available else "No microphone found — Chat mode active",
+            input_mode="both" if mic_available else "chat",
+            mic_active=mic_available,
+            tts_enabled=tts is not None,
+            wake_word_enabled=settings.wake_word_enabled,
+        )
+    else:
+        await _speak(tts, listener if mic_available else None, "Velan online. Ready when you are.")
 
     controller = ExecutionController(
         on_pause=(lambda: tts.pause_queue()) if tts is not None else None,
@@ -481,17 +510,246 @@ async def run_voice_loop(
     exit_requested = asyncio.Event()
     speak_lock = asyncio.Lock()
     awaiting_confirm = False
+    mic_enabled = mic_available
+    tts_enabled = tts is not None
+    input_mode = "both" if mic_available else "chat"
     follow_up_until = 0.0
+    stopped_reset_task: Optional[asyncio.Task[Any]] = None
     controller.bind_idle_queue(command_queue)
     monitor = ProactiveEventMonitor(controller)
 
+    def _cancel_stopped_reset() -> None:
+        nonlocal stopped_reset_task
+        if stopped_reset_task is not None and not stopped_reset_task.done():
+            stopped_reset_task.cancel()
+        stopped_reset_task = None
+
+    def _ui_sync(status: Optional[str] = None, detail: Optional[str] = None, **extra: Any) -> None:
+        if ui_bus is None:
+            return
+        updates: dict[str, Any] = dict(extra)
+        if status is not None:
+            updates["status"] = status
+        if detail is not None:
+            updates["detail"] = detail
+        if updates:
+            ui_bus.update_state(**updates)
+
+    def _voice_note(text: str, kind: str = "warn") -> None:
+        if ui_bus is not None:
+            ui_bus.publish_voice_notice(text, kind=kind)
+
+    def _schedule_idle_after_stop() -> None:
+        nonlocal stopped_reset_task
+        _cancel_stopped_reset()
+        if ui_bus is None:
+            return
+
+        async def _reset() -> None:
+            await asyncio.sleep(1.8)
+            if not controller.is_active and not exit_requested.is_set():
+                _ui_sync(
+                    "listening" if mic_enabled else "idle",
+                    "Ready — Voice & Chat" if mic_enabled else "Ready — Chat mode",
+                    awaiting_confirm=False,
+                    confirm_prompt="",
+                )
+
+        stopped_reset_task = asyncio.create_task(_reset())
+
+    def _handle_ui_command(payload: dict[str, Any]) -> None:
+        nonlocal mic_enabled, tts_enabled, input_mode, follow_up_until
+        kind = str(payload.get("type", "")).strip().lower()
+        if kind == "shutdown":
+            exit_requested.set()
+            controller.stop()
+            try:
+                command_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+            if awaiting_confirm:
+                try:
+                    confirm_queue.put_nowait("no")
+                except asyncio.QueueFull:
+                    pass
+            return
+
+        if kind == "toggle_think":
+            if ui_bus is not None:
+                ui_bus.update_state(think_enabled=bool(payload.get("enabled", True)))
+            return
+
+        if kind == "toggle_wake_word":
+            settings.wake_word_enabled = bool(payload.get("enabled", True))
+            _ui_sync(wake_word_enabled=settings.wake_word_enabled)
+            return
+
+        if kind == "toggle_tts":
+            tts_enabled = bool(payload.get("enabled", True)) and (tts is not None)
+            if not tts_enabled and tts is not None:
+                tts.stop_speaking()
+            _ui_sync(tts_enabled=tts_enabled)
+            return
+
+        if kind == "set_input_mode":
+            mode = str(payload.get("mode", "both")).strip().lower()
+            if mode not in {"both", "chat", "voice"}:
+                mode = "both"
+            if mode in {"both", "voice"} and not mic_available:
+                _voice_note("Microphone hardware is unavailable; staying in Chat mode.", kind="warn")
+                _ui_sync(input_mode="chat", mic_active=False)
+                return
+            input_mode = mode
+            if mode == "chat":
+                mic_enabled = False
+                listener.set_paused(True)
+                if not controller.is_active:
+                    _ui_sync("idle", "Chat mode active (mic muted)", input_mode="chat", mic_active=False)
+                else:
+                    _ui_sync(input_mode="chat", mic_active=False)
+            else:
+                mic_enabled = True
+                listener.set_paused(False)
+                if not controller.is_active:
+                    _ui_sync(
+                        "listening",
+                        "Voice & Chat active" if mode == "both" else "Voice active",
+                        input_mode=mode,
+                        mic_active=True,
+                    )
+                else:
+                    _ui_sync(input_mode=mode, mic_active=True)
+            return
+
+        if kind == "confirm":
+            if awaiting_confirm:
+                ans = "yes" if payload.get("approved") else "no"
+                try:
+                    confirm_queue.put_nowait(ans)
+                except asyncio.QueueFull:
+                    pass
+            return
+
+        if kind == "submit_text":
+            txt = str(payload.get("text", "")).strip()
+            if not txt:
+                return
+            _cancel_stopped_reset()
+            if awaiting_confirm:
+                try:
+                    confirm_queue.put_nowait(txt)
+                except asyncio.QueueFull:
+                    pass
+                return
+            if controller.is_active:
+                if tts is not None:
+                    tts.interrupt_current_output()
+                if controller.inject_message(txt):
+                    if ui_bus is not None:
+                        ui_bus.publish("user_message", text=txt, input_mode="chat")
+                    if controller.is_paused:
+                        controller.resume()
+                    _ui_sync("running", "Running with live chat input...")
+                else:
+                    try:
+                        command_queue.put_nowait(f"{_CHAT_INPUT_PREFIX}{txt}")
+                    except asyncio.QueueFull:
+                        pass
+                return
+            try:
+                command_queue.put_nowait(f"{_CHAT_INPUT_PREFIX}{txt}")
+            except asyncio.QueueFull:
+                pass
+            return
+
+        if kind == "control":
+            action = str(payload.get("action", "")).strip().lower()
+            _cancel_stopped_reset()
+            if action == "start":
+                if mic_available:
+                    mic_enabled = True
+                    listener.set_paused(False)
+                    if input_mode == "chat":
+                        input_mode = "both"
+                follow_up_until = time.monotonic() + settings.follow_up_window_s
+                if controller.is_paused:
+                    controller.resume()
+                    if awaiting_confirm:
+                        try:
+                            confirm_queue.put_nowait("__VELAN_RESUMED__")
+                        except asyncio.QueueFull:
+                            pass
+                    _ui_sync("running", "Resumed", mic_active=mic_enabled, input_mode=input_mode)
+                elif not controller.is_active:
+                    _ui_sync(
+                        "listening" if mic_enabled else "idle",
+                        "Listening — speak or type now" if mic_enabled else "Chat ready — type below",
+                        mic_active=mic_enabled,
+                        input_mode=input_mode,
+                    )
+            elif action == "pause":
+                if controller.is_active:
+                    if controller.pause():
+                        _ui_sync("paused", "Paused — click Continue or say 'continue'")
+                else:
+                    mic_enabled = False
+                    listener.set_paused(True)
+                    _ui_sync("idle", "Mic paused — click Start or use Chat", mic_active=False)
+            elif action == "continue":
+                if controller.is_paused:
+                    controller.resume()
+                    if awaiting_confirm:
+                        try:
+                            confirm_queue.put_nowait("__VELAN_RESUMED__")
+                        except asyncio.QueueFull:
+                            pass
+                    _ui_sync("running", "Continuing execution...")
+                elif not mic_enabled and mic_available:
+                    mic_enabled = True
+                    listener.set_paused(False)
+                    if input_mode == "chat":
+                        input_mode = "both"
+                    _ui_sync("listening", "Listening", mic_active=True, input_mode=input_mode)
+            elif action == "stop":
+                while not command_queue.empty():
+                    try:
+                        command_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                controller.stop()
+                if awaiting_confirm:
+                    try:
+                        confirm_queue.put_nowait("no")
+                    except asyncio.QueueFull:
+                        pass
+                _ui_sync("stopped", "Stopped by user")
+
+    if ui_bus is not None:
+        ui_bus.set_control_handler(_handle_ui_command)
+        _ui_sync(
+            "listening" if mic_enabled else "idle",
+            "Ready — Voice & Chat" if mic_enabled else "Ready — Chat mode",
+            mic_active=mic_enabled,
+            input_mode=input_mode,
+            tts_enabled=tts_enabled,
+        )
+
+    greeting_task: Optional[asyncio.Task[Any]] = None
+
     async def _speak_locked(text: str) -> None:
+        active_tts = tts if tts_enabled else None
         async with speak_lock:
-            await _speak(tts, listener, text)
+            await _speak(active_tts, listener if mic_available else None, text)
+
+    if ui_bus is not None and tts is not None:
+        greeting_task = asyncio.create_task(_speak_locked("Velan online. Ready when you are."))
 
     async def _voice_listener_task() -> None:
         nonlocal follow_up_until
         while not exit_requested.is_set():
+            if not mic_enabled:
+                await asyncio.sleep(0.1)
+                continue
             if not controller.is_active and not awaiting_confirm:
                 status_label = "follow-up" if time.monotonic() < follow_up_until else "listening"
                 console.print(f"[dim][{status_label}][/dim]", end="\r")
@@ -506,17 +764,28 @@ async def run_voice_loop(
                 if not is_owner:
                     if sim > 0.0:
                         console.print(f"[dim]Ignored non-owner voice (sim={sim:.2f})[/dim]")
+                        note = f"Owner voice not detected (sim={sim:.2f}, need {settings.speaker_similarity_threshold:.2f})"
+                    else:
+                        note = "Owner voice not detected (speech too short/unclear)"
+                    _voice_note(note, kind="warn")
+                    if not controller.is_active:
+                        _ui_sync("listening" if mic_enabled else "idle", note)
                     continue
 
             if not controller.is_active:
                 console.print("[yellow][transcribing][/yellow]   ", end="\r")
+                _ui_sync("verifying", "Transcribing voice...")
             try:
                 transcript = await stt.transcribe_wav_bytes(wav_bytes)
             except Exception as exc:
                 logging.exception("STT error: %s", exc)
+                if not controller.is_active:
+                    _ui_sync("listening" if mic_enabled else "idle", "Ready")
                 continue
 
             if not transcript:
+                if not controller.is_active:
+                    _ui_sync("listening" if mic_enabled else "idle", "Ready")
                 continue
 
             in_follow_up = time.monotonic() < follow_up_until
@@ -526,6 +795,7 @@ async def run_voice_loop(
             triggered_ww, ww_remainder = extract_wake_command(transcript, settings.wake_word)
             if tts is not None and tts.is_likely_echo(transcript) and ctrl is None and not triggered_ww:
                 console.print(f"[dim]Ignored TTS echo: {transcript}[/dim]")
+                _voice_note(f"Ignored TTS echo: {transcript}", kind="info")
                 continue
             exit_candidate = ww_remainder if triggered_ww else transcript
             if _is_exit_command(transcript) or (triggered_ww and _is_exit_command(exit_candidate)):
@@ -543,16 +813,19 @@ async def run_voice_loop(
                 if ctrl == "pause":
                     if controller.pause():
                         console.print(f"\n[bold yellow][paused][/bold yellow] ({transcript})")
+                        _ui_sync("paused", "Paused confirmation")
                         await _speak_locked("Paused. Say continue when ready, or stop to cancel.")
                     continue
                 if ctrl == "resume":
                     if controller.is_paused:
                         console.print(f"\n[bold green][continuing][/bold green] ({transcript})")
                         controller.resume()
+                        _ui_sync("awaiting_confirm", "Waiting for confirmation")
                         await confirm_queue.put("__VELAN_RESUMED__")
                     continue
                 if ctrl == "stop":
                     console.print(f"\n[bold red][stopping][/bold red] ({transcript})")
+                    _ui_sync("stopped", "Cancelled")
                     controller.stop()
                     await confirm_queue.put("no")
                     continue
@@ -570,14 +843,18 @@ async def run_voice_loop(
                         console.print(
                             f"\n[bold yellow][paused][/bold yellow] ({transcript}) — say new input, 'continue', or 'stop'"
                         )
+                        _ui_sync("paused", "Paused by voice")
                     continue
                 if ctrl == "pause" and inline_remainder:
                     if tts is not None:
                         tts.interrupt_current_output()
                     if controller.inject_message(inline_remainder):
                         console.print(f"\n[bold green]You (live):[/bold green] {inline_remainder}")
+                        if ui_bus is not None:
+                            ui_bus.publish("user_message", text=inline_remainder, input_mode="voice")
                         if controller.is_paused:
                             controller.resume()
+                        _ui_sync("running", "Re-steering with new voice input...")
                     else:
                         try:
                             command_queue.put_nowait(inline_remainder)
@@ -589,9 +866,13 @@ async def run_voice_loop(
                     if controller.is_paused:
                         console.print(f"\n[bold green][continuing][/bold green] ({transcript})")
                         controller.resume()
+                        _voice_note("Voice command: continue", kind="ok")
+                        _ui_sync("running", "Continuing...")
                     continue
                 if ctrl == "stop":
                     console.print(f"\n[bold red][stopping][/bold red] ({transcript})")
+                    _voice_note("Voice command: stop", kind="warn")
+                    _ui_sync("stopped", "Stopped by voice")
                     while not command_queue.empty():
                         try:
                             command_queue.get_nowait()
@@ -607,8 +888,11 @@ async def run_voice_loop(
                         tts.interrupt_current_output()
                     if controller.inject_message(cmd_text):
                         console.print(f"\n[bold green]You (live):[/bold green] {cmd_text}")
+                        if ui_bus is not None:
+                            ui_bus.publish("user_message", text=cmd_text, input_mode="voice")
                         if controller.is_paused:
                             controller.resume()
+                        _ui_sync("running", "Processing live voice input...")
                     else:
                         try:
                             command_queue.put_nowait(cmd_text)
@@ -636,10 +920,16 @@ async def run_voice_loop(
                         f"[dim]Heard (ignored - say '{settings.wake_word}' first, or run with -NoWakeWord): "
                         f"{transcript}[/dim]"
                     )
+                    note = f"Say '{settings.wake_word}' first — heard: \"{transcript}\""
+                    _voice_note(note, kind="info")
+                    _ui_sync("listening" if mic_enabled else "idle", note)
                     continue
                 if not ww_remainder:
+                    _voice_note("Wake word recognized!", kind="ok")
+                    _ui_sync("speaking", "Yes?")
                     await _speak_locked("Yes?")
                     follow_up_until = time.monotonic() + settings.follow_up_window_s
+                    _ui_sync("listening" if mic_enabled else "idle", "Follow-up listening...")
                     continue
                 command_text = ww_remainder
 
@@ -649,45 +939,85 @@ async def run_voice_loop(
                 await command_queue.put(None)
                 break
 
+            _voice_note(f"Heard: {command_text}", kind="ok")
             await command_queue.put(command_text)
+
+    async def _external_exit_watcher() -> None:
+        if external_exit is None:
+            return
+        await external_exit.wait()
+        exit_requested.set()
+        controller.stop()
+        try:
+            command_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
 
     listener_task = asyncio.create_task(_voice_listener_task())
     monitor_task = asyncio.create_task(monitor.run(exit_requested))
+    exit_watch_task = asyncio.create_task(_external_exit_watcher())
     try:
         while True:
-            command_text = await command_queue.get()
-            if command_text is None:
+            raw_item = await command_queue.get()
+            if raw_item is None:
                 if exit_requested.is_set():
                     break
                 continue
+
+            _cancel_stopped_reset()
+            if raw_item.startswith(_CHAT_INPUT_PREFIX):
+                input_source = "chat"
+                command_text = raw_item[len(_CHAT_INPUT_PREFIX) :]
+            else:
+                input_source = "voice"
+                command_text = raw_item
 
             proactive = parse_proactive_event(command_text)
             if proactive is not None:
                 source, event_text = proactive
                 console.print(f"\n[bold yellow][event ({source})][/bold yellow] {event_text}")
+                if ui_bus is not None:
+                    ui_bus.publish("proactive_event", source=source, text=event_text)
+                _ui_sync("running", f"Background event: {source}")
                 turn_input = _build_proactive_turn_prompt(source, event_text)
             else:
-                console.print(f"\n[bold green]You:[/bold green] {command_text}")
+                console.print(f"\n[bold green]You ({input_source}):[/bold green] {command_text}")
+                if ui_bus is not None:
+                    ui_bus.publish("user_message", text=command_text, input_mode=input_source)
                 timer_reply = parse_and_handle_timer_command(command_text, controller)
                 if timer_reply is not None:
+                    _ui_sync("speaking" if tts_enabled else "running", timer_reply)
+                    if ui_bus is not None:
+                        ui_bus.publish("assistant_message", text=timer_reply)
                     await _speak_locked(timer_reply)
                     follow_up_until = time.monotonic() + settings.follow_up_window_s
+                    _ui_sync("listening" if mic_enabled else "idle", "Ready")
                     continue
                 console.print("[magenta][thinking][/magenta]")
+                _ui_sync("running", "Running...")
                 turn_input = command_text
 
             async def _run_voice_turn() -> tuple[str, Optional[dict]]:
-                with use_controller(controller):
+                active_tts = tts if tts_enabled else None
+                active_listener = listener if mic_available else None
+                with use_controller(controller), use_ui_bus(ui_bus):
                     return await _handle_streaming_turn(
-                        agent, tts, listener, turn_input, thread_id, allow_barge_in=True
+                        agent, active_tts, active_listener, turn_input, thread_id, allow_barge_in=True
                     )
 
             op_task = asyncio.create_task(_run_voice_turn())
             controller.begin(op_task)
+            was_stopped = False
             try:
                 reply, pending = await op_task
 
                 while pending is not None:
+                    _ui_sync(
+                        "awaiting_confirm",
+                        "Confirmation required",
+                        awaiting_confirm=True,
+                        confirm_prompt=reply,
+                    )
                     await _speak_locked(reply)
                     console.print("[bold yellow][awaiting owner voice confirmation: say yes or no][/bold yellow]")
                     awaiting_confirm = True
@@ -709,6 +1039,7 @@ async def run_voice_loop(
                         break
                     awaiting_confirm = False
                     controller.set_awaiting_confirmation(False)
+                    _ui_sync(awaiting_confirm=False, confirm_prompt="")
 
                     if confirm_text is None:
                         approved = False
@@ -716,44 +1047,63 @@ async def run_voice_loop(
                         console.print(f"[bold green]You (confirm):[/bold green] {confirm_text}")
                         approved = _is_affirmative(confirm_text)
 
+                    _ui_sync("running" if approved else "stopped", "Executing..." if approved else "Cancelled")
+
                     async def _run_voice_confirm() -> tuple[str, Optional[dict]]:
-                        with use_controller(controller):
+                        with use_controller(controller), use_ui_bus(ui_bus):
                             return await agent.resume_confirmation(approved, thread_id=thread_id)
 
                     confirm_task = asyncio.create_task(_run_voice_confirm())
                     controller.set_task(confirm_task)
                     reply, pending = await confirm_task
                     if pending is None:
+                        _ui_sync("speaking" if tts_enabled else "running", "Responding...")
                         await _speak_locked(reply)
             except (OperationStoppedError, asyncio.CancelledError):
+                was_stopped = True
                 awaiting_confirm = False
                 controller.set_awaiting_confirmation(False)
+                _ui_sync("stopped", "Stopped", awaiting_confirm=False, confirm_prompt="")
                 await agent.cleanup_stopped_turn(thread_id)
                 if not exit_requested.is_set():
+                    if ui_bus is not None:
+                        ui_bus.publish("assistant_message", text="Stopped.")
                     await _speak_locked("Stopped.")
             finally:
                 awaiting_confirm = False
                 controller.set_awaiting_confirmation(False)
                 controller.finish()
+                if not exit_requested.is_set():
+                    if was_stopped:
+                        _schedule_idle_after_stop()
+                    else:
+                        _ui_sync(
+                            "listening" if mic_enabled else "idle",
+                            "Ready",
+                            awaiting_confirm=False,
+                            confirm_prompt="",
+                        )
 
             follow_up_until = time.monotonic() + settings.follow_up_window_s
             if exit_requested.is_set() and command_queue.empty():
                 break
 
-        if exit_requested.is_set():
+        if exit_requested.is_set() and (external_exit is None or not external_exit.is_set()):
             await _speak_locked("Shutting down. Goodbye.")
     finally:
         exit_requested.set()
+        _cancel_stopped_reset()
         controller.cancel_all_timers()
         controller.stop()
-        for bg_task in (monitor_task, listener_task):
-            if not bg_task.done():
+        for bg_task in (greeting_task, exit_watch_task, monitor_task, listener_task):
+            if bg_task is not None and not bg_task.done():
                 bg_task.cancel()
                 try:
                     await bg_task
                 except BaseException:
                     pass
-        await listener.stop()
+        if mic_available:
+            await listener.stop()
 
 
 async def async_main(args: argparse.Namespace) -> int:
@@ -871,9 +1221,10 @@ async def async_main(args: argparse.Namespace) -> int:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Velan local voice-controlled AI assistant")
     mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument("--mode", choices=["voice", "text"], default="voice", help="Interaction mode")
+    mode_group.add_argument("--mode", choices=["voice", "text", "ui"], default="voice", help="Interaction mode")
     mode_group.add_argument("--voice", action="store_const", const="voice", dest="mode", help="Use voice input mode")
     mode_group.add_argument("--text", action="store_const", const="text", dest="mode", help="Use text input mode")
+    mode_group.add_argument("--ui", action="store_const", const="ui", dest="mode", help="Launch standalone Desktop HUD app")
     parser.add_argument("--no-wake-word", action="store_true", help="Listen continuously without wake word")
     parser.add_argument("--no-speaker-verify", action="store_true", help="Disable owner-only speaker verification")
     parser.add_argument("--enroll-voice", action="store_true", help="Record enrollment samples and build voiceprint")
@@ -885,6 +1236,20 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.mode == "ui":
+        from velan.ui.desktop_app import launch_desktop_hud
+
+        tid = args.thread
+        if args.new_session:
+            tid = f"velan-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        code = launch_desktop_hud(
+            no_wake_word=args.no_wake_word,
+            no_speaker_verify=args.no_speaker_verify,
+            no_tts=args.no_tts,
+            thread_id=tid,
+        )
+        sys.exit(code)
+
     try:
         code = asyncio.run(async_main(args))
     except KeyboardInterrupt:

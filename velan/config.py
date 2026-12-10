@@ -36,11 +36,30 @@ class VelanSettings(BaseSettings):
     ollama_temperature: float = 0.2
     ollama_num_ctx: int = 3072
     ollama_num_predict: int = 160
+    ollama_reasoning_num_predict: int = 448
     ollama_num_thread: int = 8
     ollama_keep_alive: str = "15m"
     ollama_reasoning: bool = False
     max_history_messages: int = 10
     fast_path_enabled: bool = True
+
+    # Frequent WhatsApp contacts for phonetic STT auto-correction
+    frequent_whatsapp_contacts: tuple[str, ...] = (
+        "Manasa",
+        "Maruthi",
+        "Chill Vibes Club",
+        "Rohit",
+        "Prathvik",
+        "Gowtham",
+        "Akash",
+        "Viswateja",
+        "Suhasini",
+    )
+
+    # Desktop HUD App (native pywebview + FastAPI local bridge)
+    ui_host: str = "127.0.0.1"
+    ui_port: int = 8765
+    ui_think_default: bool = False
 
     # Speech-to-Text (Moonshine v2 real-time ONNX + whisper.cpp fallback)
     stt_backend: Literal["moonshine", "whisper"] = "moonshine"
@@ -59,7 +78,10 @@ class VelanSettings(BaseSettings):
     whisper_best_of: int = 1
     whisper_audio_ctx: int = 512
     whisper_language: str = "en"
-    whisper_initial_prompt: str = "Velan, hey Velan, open YouTube, open WhatsApp, pause, continue, stop."
+    whisper_initial_prompt: str = (
+        "Velan, hey Velan, open YouTube, open WhatsApp, pause, continue, stop, "
+        "Manasa, Maruthi, Chill Vibes Club, Rohit, Prathvik, Gowtham, Akash, Viswateja, Suhasini."
+    )
 
     # Text-to-Speech (Piper)
     piper_model_path: Path = PROJECT_ROOT / "piper" / "voices" / "en_US-bryce-medium.onnx"

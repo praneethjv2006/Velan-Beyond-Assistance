@@ -33,12 +33,17 @@ winrt-Windows.Graphics.Imaging>=4.0.0
 winrt-Windows.Media.Ocr>=4.0.0
 winrt-Windows.Storage.Streams>=4.0.0
 
-# Configuration & CLI UX
+# Configuration & CLI / Desktop HUD
 pydantic>=2.10.0
 pydantic-settings>=2.7.0
 python-dotenv>=1.0.1
 rich>=13.9.4
 httpx>=0.28.0
+fastapi>=0.115.0
+uvicorn>=0.34.0
+websockets>=14.0
+pywebview>=6.2.1
+pystray>=0.19.5
 
 # Interactive Browser & Official-Site Verification
 playwright>=1.60.0
